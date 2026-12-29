@@ -146,7 +146,11 @@ pub fn compress(input: &[u8], settings: &Settings) -> Result<Compressed, Error> 
 fn compress_decoded(input: &[u8], bitmap: &codec::Bitmap, settings: &Settings) -> Result<Compressed, Error> {
     let (w, h) = (bitmap.width, bitmap.height);
     let (searched, report) = search::run(&bitmap.pixels, w, h, settings)?;
-    finish(input, searched, report, &bitmap.pixels, settings, |palette, indices| codec::encode_palette(palette, indices, w, h))
+    finish_still(input, bitmap, searched, report, settings)
+}
+
+fn finish_still(input: &[u8], bitmap: &codec::Bitmap, searched: Vec<u8>, report: Report, settings: &Settings) -> Result<Compressed, Error> {
+    finish(input, searched, report, &bitmap.pixels, settings, |palette, indices| codec::encode_palette(palette, indices, bitmap.width, bitmap.height))
 }
 
 /// The search's file optimized, or the fallbacks `compress` describes; `encode` writes `pixels` (an

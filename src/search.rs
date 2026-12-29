@@ -32,6 +32,11 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+mod still;
+#[cfg(feature = "webp")]
+pub(crate) use still::WebpSearch;
 
 use fast_ssim2::{PixelDescriptor, PixelSlice, Ssimulacra2Config, Ssimulacra2Reference};
 use rgb::ComponentBytes;
@@ -257,8 +262,10 @@ pub fn score(source: &[RGBA], distorted: &[RGBA], w: usize, h: usize) -> Result<
 
 /// Scores any number of versions of one image against it as the search does (small images
 /// enlarged, a lean reference for large ones), with its reference built once: WebP's candidates.
+#[derive(Clone)]
 pub struct Scorer {
-    reference: Ssimulacra2Reference,
+    reference: Arc<Ssimulacra2Reference>,
+    opaque: bool,
     w: usize,
     h: usize,
     factor: usize,
@@ -268,8 +275,9 @@ impl Scorer {
     pub fn new(source: &[RGBA], w: usize, h: usize) -> Result<Self, BoxError> {
         let factor = enlargement(w, h);
         let bytes = enlarged_bytes(source, w, h, factor);
-        let reference = new_reference(&slice(&bytes, w * factor, h * factor, is_opaque(source))?)?;
-        Ok(Scorer { reference, w, h, factor })
+        let opaque = is_opaque(source);
+        let reference = new_reference(&slice(&bytes, w * factor, h * factor, opaque)?)?;
+        Ok(Scorer { reference: Arc::new(reference), opaque, w, h, factor })
     }
 
     /// The pixels each scoring compares: the image's, enlarged if small.
@@ -278,9 +286,16 @@ impl Scorer {
     }
 
     pub fn score(&self, distorted: &[RGBA]) -> Result<f64, BoxError> {
+        self.compare(distorted, is_opaque(distorted))
+    }
+
+    fn compare(&self, distorted: &[RGBA], opaque: bool) -> Result<f64, BoxError> {
         let (w, h) = (self.w * self.factor, self.h * self.factor);
+        if self.factor == 2 && self.opaque && opaque && w >= 8 && h >= 8 && distorted.len() == self.w * self.h {
+            return Ok(self.reference.compare_rgbx8_2x(distorted.as_bytes(), &ssim_config())?);
+        }
         let bytes = enlarged_bytes(distorted, self.w, self.h, self.factor);
-        Ok(self.reference.compare_with_config(&slice(&bytes, w, h, is_opaque(distorted))?, &ssim_config())?)
+        Ok(self.reference.compare_with_config(&slice(&bytes, w, h, opaque)?, &ssim_config())?)
     }
 }
 
@@ -356,29 +371,7 @@ fn run_frames(pixels: &[RGBA], w: usize, h: usize, animation: Option<(usize, &Ti
         Some((frames, _)) => animation_preview(w, h, frames, options.preview_pixels),
     };
     if k == 1 && picked.is_none() {
-        let mut search = Search::new(pixels, w, h, animation, options);
-        let target = match options.target {
-            Some(target) => target,
-            None => full_auto_target(&mut search, &variants)?,
-        };
-        let ((colors, variant), miss) = search.best(target, &variants)?;
-        let png = search.encoded((colors, variant)).to_vec();
-        let score = search.evaluate(colors, variant)?;
-        let report = Report {
-            target,
-            colors,
-            variant,
-            score,
-            evaluations: search.scored().count(),
-            checks: 0,
-            miss,
-            preview: 1,
-            preview_score: score,
-            frames: animation.map_or(1, |(frames, _)| frames),
-            preview_frames: 0,
-            profile: search.profile,
-        };
-        return Ok((png, report));
+        return Search::new(pixels, w, h, animation, options).full(&variants, options);
     }
 
     // An image of at most 256 colors is often a palette PNG already, dithered: averaging would blur
@@ -573,7 +566,11 @@ struct Search<'p> {
     timing: Option<&'p Timing>,
     factor: usize,
     opaque: bool,
-    reference: Option<Ssimulacra2Reference>,
+    reference: Option<Scorer>,
+    prepared: Option<Arc<palette::Prepared>>,
+    /// The first WebP pass. Move a hit into evaluations only when this pass asks
+    /// for it, so selection, extra candidates and reported counts stay local.
+    previous: HashMap<(u32, Variant), Evaluation>,
     /// An animation's references, one per frame.
     frame_references: Vec<Ssimulacra2Reference>,
     /// Every frame's score in the latest animation scoring.
@@ -596,6 +593,8 @@ impl<'p> Search<'p> {
             factor: enlargement(w, h),
             opaque: is_opaque(pixels),
             reference: None,
+            prepared: None,
+            previous: HashMap::new(),
             frame_references: Vec::new(),
             frame_scores: Vec::new(),
             palettes: HashMap::new(),
@@ -728,6 +727,7 @@ impl<'p> Search<'p> {
         for &key in &keys {
             self.candidate(key)?;
         }
+        self.encode_finalists(&keys);
         keys.sort_by_cached_key(|&key| self.encoded(key).len());
         Ok(keys)
     }
@@ -848,20 +848,10 @@ impl<'p> Search<'p> {
         if self.frames > 1 {
             return self.frames_score_of(palette, indices);
         }
-        let (w, h) = (self.w * self.factor, self.h * self.factor);
-        if self.reference.is_none() {
-            let t = self.tick();
-            let source = enlarged_bytes(self.pixels, self.w, self.h, self.factor);
-            self.reference = Some(new_reference(&slice(&source, w, h, self.opaque)?)?);
-            self.profile.reference += self.tick() - t;
-        }
+        self.ensure_reference()?;
         let t = self.tick();
         let remapped: Vec<RGBA> = indices.iter().map(|&i| palette[i as usize]).collect();
-        let bytes = enlarged_bytes(&remapped, self.w, self.h, self.factor);
-        // Whole-image scoring (multi-threaded through fast-ssim2's rayon feature); its strip mode
-        // is no faster here and drifts from libjxl's scores by up to 2.4 points.
-        let reference = self.reference.as_ref().unwrap();
-        let score = reference.compare_with_config(&slice(&bytes, w, h, is_opaque(palette))?, &ssim_config())?;
+        let score = self.reference.as_ref().unwrap().compare(&remapped, is_opaque(palette))?;
         self.profile.score += self.tick() - t;
         Ok(score)
     }
@@ -921,28 +911,43 @@ impl<'p> Search<'p> {
         if self.evaluations.contains_key(&(colors, variant)) {
             return Ok(());
         }
+        if let Some(cached) = self.previous.remove(&(colors, variant)) {
+            self.evaluations.insert((colors, variant), cached);
+            return Ok(());
+        }
+        let prepared = self.prepared.as_deref();
         let t0 = self.tick();
         let palette_key = (colors, variant.source);
         // an animation's frames stacked into one tall image
         let all_h = self.h * self.frames;
         if !self.palettes.contains_key(&palette_key) {
             let palette = match variant.source {
-                Source::Search => palette::SEARCH.palette(self.pixels, self.w, all_h, colors),
-                Source::Plain => palette::PLAIN.palette(self.pixels, self.w, all_h, colors),
+                Source::Search => palette::SEARCH.palette(self.pixels, self.w, all_h, colors, prepared),
+                Source::Plain => palette::PLAIN.palette(self.pixels, self.w, all_h, colors, prepared),
                 Source::Refined => {
                     let base = match self.palettes.get(&(colors, Source::Plain)) {
                         Some(palette) => palette.clone(),
-                        None => palette::PLAIN.palette(self.pixels, self.w, all_h, colors),
+                        None => palette::PLAIN.palette(self.pixels, self.w, all_h, colors, prepared),
                     };
                     refine_palette(self.pixels, &base, REFINE_ITERATIONS, REFINE_POWER)
                 }
-                Source::Wu => wu_palette(self.pixels, colors as usize).ok_or("Wu's palette needs an opaque image")?,
+                Source::Wu => wu_palette(self.pixels, colors as usize, prepared).ok_or("Wu's palette needs an opaque image")?,
             };
             self.palettes.insert(palette_key, palette);
         }
         let t1 = self.tick();
         let palette = self.palettes[&palette_key].clone();
-        let indices = self.remapped(&palette, variant);
+        // Smoothing follows dithering, so the unsmoothed variant already has
+        // the exact indices we need. APNG applies additional inter-frame rules.
+        let plain = (colors, Variant { rdo: None, ..variant });
+        let indices = match (self.timing, variant.rdo, self.evaluations.get(&plain)) {
+            (None, Some(delta), Some(e)) => {
+                let mut indices = e.indices.clone();
+                prefer_neighbours(self.pixels, &palette, &mut indices, self.w, delta);
+                indices
+            }
+            _ => self.remapped(&palette, variant),
+        };
         self.profile.quantize += t1 - t0;
         self.profile.remap += self.tick() - t1;
         self.evaluations.insert((colors, variant), Evaluation { score: None, palette, indices, png: None });
@@ -953,15 +958,18 @@ impl<'p> Search<'p> {
     /// is the frame before's keeping that frame's index.
     fn remapped(&self, palette: &[RGBA], variant: Variant) -> Vec<u8> {
         let (w, h, n) = (self.w, self.h, self.w * self.h);
-        let frames: Vec<&[RGBA]> = self.pixels.chunks_exact(n).collect();
-        let remapped = par::map(&frames, |frame| {
-            let mut indices = remap(frame, w, h, palette, variant.dither as f32 / 100.0);
+        let one = |frame: &[RGBA]| {
+            let mut indices = remap(frame, w, h, palette, variant.dither as f32 / 100.0, self.prepared.as_ref().map(|p| &p.maps));
             if let Some(delta) = variant.rdo {
                 prefer_neighbours(frame, palette, &mut indices, w, delta);
             }
             indices
-        });
-        let mut indices = remapped.concat();
+        };
+        if self.frames == 1 {
+            return one(self.pixels);
+        }
+        let frames: Vec<_> = self.pixels.chunks_exact(n).collect();
+        let mut indices = par::map(&frames, |frame| one(frame)).concat();
         for f in 1..frames.len() {
             for p in 0..n {
                 if frames[f][p] == frames[f - 1][p] {
@@ -1029,6 +1037,18 @@ fn enlarged_bytes(pixels: &[RGBA], w: usize, h: usize, factor: usize) -> Cow<'_,
         return Cow::Borrowed(pixels.as_bytes());
     }
     let mut out = Vec::with_capacity(pixels.len() * factor * factor * 4);
+    if factor == 2 {
+        for row in pixels.chunks_exact(w) {
+            let start = out.len();
+            for p in row {
+                let bytes = [p.r, p.g, p.b, p.a];
+                out.extend_from_slice(&bytes);
+                out.extend_from_slice(&bytes);
+            }
+            out.extend_from_within(start..);
+        }
+        return Cow::Owned(out);
+    }
     for y in 0..h * factor {
         let row = &pixels[(y / factor) * w..(y / factor + 1) * w];
         for x in 0..w * factor {

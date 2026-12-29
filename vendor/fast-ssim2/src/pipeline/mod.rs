@@ -53,7 +53,7 @@ impl Fma for f32 {
 }
 
 pub mod gauss;
-mod lut8;
+pub(crate) mod lut8;
 pub mod maps;
 pub mod precompute;
 #[cfg(feature = "hdr-pu")]
@@ -381,7 +381,7 @@ pub fn downsample_planes(
         }
     };
     #[cfg(feature = "rayon")]
-    {
+    if width * height >= 16_384 {
         use rayon::prelude::*;
         out.par_iter_mut().enumerate().for_each(|(c, plane)| {
             plane
@@ -389,13 +389,11 @@ pub fn downsample_planes(
                 .enumerate()
                 .for_each(|(oy, row)| fill(c, oy, row));
         });
+        return (out, nw, nh);
     }
-    #[cfg(not(feature = "rayon"))]
-    {
-        for c in 0..3 {
-            for (oy, row) in out[c].chunks_mut(nw).enumerate() {
-                fill(c, oy, row);
-            }
+    for (c, plane) in out.iter_mut().enumerate() {
+        for (oy, row) in plane.chunks_mut(nw).enumerate() {
+            fill(c, oy, row);
         }
     }
     (out, nw, nh)

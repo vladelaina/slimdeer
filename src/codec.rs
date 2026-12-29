@@ -228,7 +228,13 @@ enum Strategy {
 /// recompressed by `optimize` anyway.
 pub(crate) fn best_idat(rows: &[Vec<u8>], bpp: usize) -> Vec<u8> {
     let strategies = [Strategy::Fixed(0), Strategy::Fixed(1), Strategy::Fixed(2), Strategy::Fixed(4), Strategy::Adaptive];
-    strategies.into_iter().map(|s| compress_to_vec_zlib(&filter_rows(rows, bpp, s), 4)).min_by_key(|idat| idat.len()).unwrap()
+    let encode = |&s: &Strategy| compress_to_vec_zlib(&filter_rows(rows, bpp, s), 4);
+    // Keep strategy order for equal-length files and bound concurrent deflate buffers.
+    if cfg!(feature = "parallel") && (8_192..=crate::PREVIEW_PIXELS).contains(&(rows.len() * rows.first().map_or(0, Vec::len))) {
+        crate::par::map(&strategies, encode).into_iter().min_by_key(Vec::len).unwrap()
+    } else {
+        strategies.iter().map(encode).min_by_key(Vec::len).unwrap()
+    }
 }
 
 fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy) -> Vec<u8> {

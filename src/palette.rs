@@ -7,6 +7,11 @@ use std::collections::{HashMap, HashSet};
 use crate::color::{distance, to_color, to_rgba, Color, Nearest, DIM};
 use crate::{par, RGBA};
 
+mod cache;
+mod online;
+pub(crate) use cache::Prepared;
+type Entry = (Color, f32);
+
 /// Palettes are built from at most this many histogram entries: past it, colors that differ only in
 /// their lowest bits are merged (their weighted mean), which keeps k-means quick on photos.
 const MAX_ENTRIES: usize = 1 << 18;
@@ -17,7 +22,7 @@ const WU_RANGES: [(f32, f32); 3] = [(0.0, 255.0), (-0.2339 * 255.0, 0.2763 * 255
 /// Pixels sampled by online k-means: past this, more barely move the centers.
 const ONLINE_SAMPLES: usize = 1 << 18;
 /// Colors per parallel task when k-means picks their nearest centers.
-const PICK_SLICE: usize = 1 << 10;
+const PICK_SLICE: usize = 256;
 
 /// How a palette is built: k-means rounds, and the error-feedback gain (None: a single pass). With
 /// feedback the palette is built twice: the first one, remapped without dithering, measures how far
@@ -36,10 +41,10 @@ pub const PLAIN: Quantizer = Quantizer { rounds: 5, feedback: None };
 
 impl Quantizer {
     /// Palette of at most `colors` entries.
-    pub fn palette(&self, pixels: &[RGBA], w: usize, h: usize, colors: u32) -> Vec<RGBA> {
-        let mut palette = build(pixels, None, colors as usize, self.rounds);
+    pub fn palette(&self, pixels: &[RGBA], w: usize, h: usize, colors: u32, prepared: Option<&Prepared>) -> Vec<RGBA> {
+        let mut palette = build(pixels, None, colors as usize, self.rounds, prepared);
         if let Some(gain) = self.feedback {
-            let indices = crate::remap::remap(pixels, w, h, &palette, 0.0);
+            let indices = crate::remap::remap(pixels, w, h, &palette, 0.0, prepared.map(|p| &p.maps));
             let map: Vec<u8> = pixels
                 .iter()
                 .zip(&indices)
@@ -49,7 +54,7 @@ impl Quantizer {
                     (32.0 + gain * err as f32).min(255.0) as u8
                 })
                 .collect();
-            palette = build(pixels, Some(&map), colors as usize, self.rounds);
+            palette = build(pixels, Some(&map), colors as usize, self.rounds, prepared);
         }
         palette
     }
@@ -62,7 +67,7 @@ fn histogram(pixels: &[RGBA], weights: Option<&[u8]>) -> Vec<(RGBA, f32)> {
     // parallel and merged. Weighted counts keep their one pass, in pixel order, as do builds
     // without threads.
     let counts = if cfg!(feature = "parallel") && weights.is_none() && pixels.len() < 1 << 24 {
-        let mut counts: HashMap<RGBA, f32> = HashMap::new();
+        let mut counts: HashMap<RGBA, f32> = HashMap::with_capacity(pixels.len().min(32_768));
         for part in par::split(pixels, 16, |part| counted(part, None)) {
             for (c, n) in part {
                 *counts.entry(c).or_default() += n;
@@ -77,7 +82,7 @@ fn histogram(pixels: &[RGBA], weights: Option<&[u8]>) -> Vec<(RGBA, f32)> {
 
 /// `histogram`'s counting: runs of one color add up first, then go into the map.
 fn counted(pixels: &[RGBA], weights: Option<&[u8]>) -> HashMap<RGBA, f32> {
-    let mut counts: HashMap<RGBA, f32> = HashMap::new();
+    let mut counts: HashMap<RGBA, f32> = HashMap::with_capacity(pixels.len().min(32_768));
     let mut run: Option<(RGBA, f32)> = None;
     for (k, &p) in pixels.iter().enumerate() {
         let p = if p.a == 0 { RGBA::new(0, 0, 0, 0) } else { p };
@@ -103,12 +108,48 @@ fn packed(c: &RGBA, shift: u8) -> u32 {
     u32::from_be_bytes([c.r >> shift, c.g >> shift, c.b >> shift, c.a])
 }
 
+/// Histogram keys are unique. A stable pass per byte produces the same order as packed(c, 0).
+fn sort_counts(counts: &mut Vec<(RGBA, f32)>) {
+    if !(4096..=MAX_ENTRIES).contains(&counts.len()) {
+        counts.sort_unstable_by_key(|(c, _)| packed(c, 0));
+        return;
+    }
+    let mut scratch = counts.clone();
+    for shift in [0, 8, 16, 24] {
+        let byte = |c: &RGBA| ((packed(c, 0) >> shift) & 255u32) as usize;
+        let mut pos = [0; 256];
+        for (c, _) in counts.iter() {
+            pos[byte(c)] += 1;
+        }
+        let mut total = 0;
+        for n in &mut pos {
+            (total, *n) = (total + *n, total);
+        }
+        for item in counts.iter() {
+            let i = &mut pos[byte(&item.0)];
+            scratch[*i] = *item;
+            *i += 1;
+        }
+        std::mem::swap(counts, &mut scratch);
+    }
+}
+
+fn convert_counts(counts: &[(RGBA, f32)]) -> Vec<Entry> {
+    let mut result = vec![([0.; DIM], 0.); counts.len()];
+    par::fill(&mut result, 1024, |start, chunk| {
+        for (entry, &(pixel, weight)) in chunk.iter_mut().zip(&counts[start..]) {
+            *entry = (to_color(pixel), weight);
+        }
+    });
+    result
+}
+
 /// Histogram counts as palette-building entries, in a fixed order; past MAX_ENTRIES, merged by
 /// dropping as few low bits as gets them under it.
 fn entries(mut counts: Vec<(RGBA, f32)>) -> Vec<(Color, f32)> {
-    counts.sort_unstable_by_key(|(c, _)| packed(c, 0));
+    sort_counts(&mut counts);
     if counts.len() <= MAX_ENTRIES {
-        return counts.into_iter().map(|(c, n)| (to_color(c), n)).collect();
+        return convert_counts(&counts);
     }
     let shift = (1..8)
         .find(|&s| {
@@ -153,7 +194,10 @@ fn stats(entries: &[(Color, f32)]) -> (Color, f64) {
 
 /// Up to `k` box means: the box with the largest squared error splits next, along its widest
 /// channel (by weighted variance), where the two halves' squared error along it is smallest.
-fn median_cut(entries: &mut [(Color, f32)], k: usize) -> Vec<Color> {
+fn median_cut(entries: &mut [Entry], k: usize, mut history: Option<&mut cache::Cuts>) -> Vec<Color> {
+    // Opaque entries repeat the coordinates over the two backgrounds. max_by keeps
+    // the last equal variance, so compute only the second copy in that case.
+    let first = if entries.iter().all(|e| e.0[..3] == e.0[3..]) { 3 } else { 0 };
     let mut boxes: Vec<(usize, usize, Color, f64)> = Vec::new();
     let (mean, sse) = stats(entries);
     boxes.push((0, entries.len(), mean, sse));
@@ -165,11 +209,11 @@ fn median_cut(entries: &mut [(Color, f32)], k: usize) -> Vec<Color> {
         let part = &mut entries[start..end];
         let mut var = [0f64; DIM];
         for (c, w) in part.iter() {
-            for ch in 0..DIM {
+            for ch in first..DIM {
                 var[ch] += *w as f64 * (c[ch] - mean[ch]) as f64 * (c[ch] - mean[ch]) as f64;
             }
         }
-        let ch = (0..DIM).max_by(|&a, &b| var[a].total_cmp(&var[b])).unwrap();
+        let ch = (first..DIM).max_by(|&a, &b| var[a].total_cmp(&var[b])).unwrap();
         part.sort_unstable_by(|a, b| a.0[ch].total_cmp(&b.0[ch]));
         // prefix sums along the channel: the split minimizing the halves' summed squared error
         let (mut w_all, mut x_all, mut xx_all) = (0f64, 0f64, 0f64);
@@ -197,11 +241,18 @@ fn median_cut(entries: &mut [(Color, f32)], k: usize) -> Vec<Color> {
             }
         }
         if best == f64::MAX {
+            // Even an unsuccessful sort can permute equal colors. Replay only earlier cuts.
+            history = None;
             boxes[b].3 = 0.0; // all equal along the widest channel: can't split
             continue;
         }
         let (lm, ls) = stats(&part[..split]);
         let (rm, rs) = stats(&part[split..]);
+        if let Some(cuts) = history.as_deref_mut() {
+            if !cuts.record(b, start, part, lm, rm) {
+                history = None;
+            }
+        }
         boxes[b] = (start, start + split, lm, ls);
         boxes.push((start + split, end, rm, rs));
     }
@@ -210,8 +261,8 @@ fn median_cut(entries: &mut [(Color, f32)], k: usize) -> Vec<Color> {
 
 /// Weighted Lloyd iterations; the first `fixed` centers stay put. A center left with no colors
 /// moves to the worst-served color.
-fn kmeans(entries: &[(Color, f32)], centers: &mut [Color], fixed: usize, iterations: usize) {
-    let mut assigned: Vec<u8> = vec![0; entries.len()];
+fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: usize, previous: Option<&[u8]>) -> Vec<u8> {
+    let mut assigned = previous.map_or_else(|| vec![0; entries.len()], |a| a.to_vec());
     let mut picks: Vec<u8> = vec![0; entries.len()];
     for it in 0..iterations {
         let nearest = Nearest::new(centers);
@@ -220,7 +271,7 @@ fn kmeans(entries: &[(Color, f32)], centers: &mut [Color], fixed: usize, iterati
         // CHUNK-sized parts and color order, so the centers come out the same.
         par::fill(&mut picks, PICK_SLICE, |offset, slice| {
             for (e, pick) in slice.iter_mut().enumerate() {
-                *pick = nearest.find(&entries[offset + e].0, (it > 0).then_some(assigned[offset + e])).0;
+                *pick = nearest.find(&entries[offset + e].0, (it > 0 || previous.is_some()).then_some(assigned[offset + e])).0;
             }
         });
         let parts = par::chunked(entries, |offset, chunk| {
@@ -234,7 +285,7 @@ fn kmeans(entries: &[(Color, f32)], centers: &mut [Color], fixed: usize, iterati
             }
             sums
         });
-        assigned.copy_from_slice(&picks);
+        std::mem::swap(&mut assigned, &mut picks);
         let mut sums = vec![([0f64; DIM], 0f64); centers.len()];
         for part in parts {
             for (s, p) in sums.iter_mut().zip(part) {
@@ -259,6 +310,7 @@ fn kmeans(entries: &[(Color, f32)], centers: &mut [Color], fixed: usize, iterati
             }
         }
     }
+    assigned
 }
 
 /// Wu's color quantizer (Xiaolin Wu, "Efficient Statistical Computations for Optimal Color
@@ -385,65 +437,32 @@ fn wu(entries: &[(Color, f32)], k: usize) -> Vec<Color> {
         .collect()
 }
 
-/// Online k-means on opaque colors: `samples` pixels drawn uniformly (a fixed pseudo-random
-/// sequence, SplitMix64, so every platform draws the same), each moving its nearest center toward
-/// itself by count^-1/2 of the way, count being how many samples that center has taken. The large
-/// early steps let centers leave poor starting points, which batch k-means rarely does: on photos
-/// this gives files up to 15% smaller at the same score.
-fn online_kmeans(pixels: &[RGBA], centers: &mut [Color], samples: usize) {
-    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut next = || {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
-    let mut counts = vec![0u32; centers.len()];
-    for _ in 0..samples {
-        let pixel = pixels[(((next() >> 32) * pixels.len() as u64) >> 32) as usize];
-        let c = to_color(pixel);
-        let (mut best, mut dist) = (0, f32::MAX);
-        for (i, e) in centers.iter().enumerate() {
-            let d = (c[0] - e[0]) * (c[0] - e[0]) + (c[1] - e[1]) * (c[1] - e[1]) + (c[2] - e[2]) * (c[2] - e[2]);
-            if d < dist {
-                (best, dist) = (i, d);
-            }
-        }
-        counts[best] += 1;
-        let rate = 1.0 / (counts[best] as f32).sqrt();
-        let e = &mut centers[best];
-        for k in 0..3 {
-            e[k] += rate * (c[k] - e[k]);
-            e[k + 3] = e[k];
-        }
-    }
-}
-
 /// A palette for an opaque image from Wu's quantizer refined by online k-means; None if any pixel
 /// is translucent.
-pub fn wu_palette(pixels: &[RGBA], colors: usize) -> Option<Vec<RGBA>> {
+pub fn wu_palette(pixels: &[RGBA], colors: usize, prepared: Option<&Prepared>) -> Option<Vec<RGBA>> {
     if pixels.iter().any(|p| p.a < 255) || colors == 0 {
         return None;
     }
-    let entries = entries(histogram(pixels, None));
-    let mut centers: Vec<Color> = if entries.len() <= colors { entries.iter().map(|e| e.0).collect() } else { wu(&entries, colors) };
+    let local;
+    let entries = if let Some(p) = prepared {
+        &p.entries
+    } else {
+        local = entries(histogram(pixels, None));
+        &local
+    };
+    let mut centers: Vec<Color> = if entries.len() <= colors { entries.iter().map(|e| e.0).collect() } else { wu(entries, colors) };
     if entries.len() > colors {
-        online_kmeans(pixels, &mut centers, pixels.len().min(ONLINE_SAMPLES));
+        online::refine(pixels, &mut centers, prepared);
     }
-    let mut out: Vec<RGBA> = Vec::with_capacity(centers.len());
-    for c in centers {
-        let c = to_rgba(c);
-        if !out.contains(&c) {
-            out.push(c);
-        }
-    }
-    Some(out)
+    Some(palette_colors(centers))
 }
 
 /// A palette of at most `colors` entries. Pixels count by `weights` (an importance map, 0–255) when
 /// given. A fully transparent entry is kept if any pixel is.
-fn build(pixels: &[RGBA], weights: Option<&[u8]>, colors: usize, rounds: usize) -> Vec<RGBA> {
+fn build(pixels: &[RGBA], weights: Option<&[u8]>, colors: usize, rounds: usize, prepared: Option<&Prepared>) -> Vec<RGBA> {
+    if let Some(p) = prepared {
+        return palette_colors(p.centers(weights, colors, rounds));
+    }
     let mut counts = histogram(pixels, weights);
     let mut pinned: Vec<Color> = Vec::new();
     if pixels.iter().any(|p| p.a == 0) {
@@ -456,9 +475,13 @@ fn build(pixels: &[RGBA], weights: Option<&[u8]>, colors: usize, rounds: usize) 
     if entries.len() <= free {
         centers.extend(entries.iter().map(|e| e.0));
     } else if free > 0 {
-        centers.extend(median_cut(&mut entries, free));
-        kmeans(&entries, &mut centers, pinned.len(), rounds);
+        centers.extend(median_cut(&mut entries, free, None));
+        kmeans(&entries, &mut centers, pinned.len(), rounds, None);
     }
+    palette_colors(centers)
+}
+
+fn palette_colors(centers: Vec<Color>) -> Vec<RGBA> {
     let mut out: Vec<RGBA> = Vec::with_capacity(centers.len());
     for c in centers {
         let c = to_rgba(c);

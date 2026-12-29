@@ -18,11 +18,15 @@ fn main() {
         // differ from the plain C's), and no WEBP_USE_THREAD
         .define("HAVE_CONFIG_H", None)
         .define("NDEBUG", None)
-        // clang fuses a * b + c where the target has FMA (arm64), and a fused result differs
-        .flag("-ffp-contract=off")
-        .flag("-include")
-        .flag(clib.join("slimdeer_clib.h").to_str().unwrap())
         .warnings(false);
+    // Include our math shims before every source file. MSVC uses /FI and disables
+    // implicit multiply-add contraction under /fp:precise.
+    let header = clib.join("slimdeer_clib.h");
+    if build.get_compiler().is_like_msvc() {
+        build.flag("/fp:precise").flag(format!("/FI{}", header.display()));
+    } else {
+        build.flag("-ffp-contract=off").flag("-include").flag(header.to_str().unwrap());
+    }
     if wasm {
         build.include(env::var("DEP_SLIMDEER_CLIB_LIBC").unwrap()).flag("-ffreestanding");
     }

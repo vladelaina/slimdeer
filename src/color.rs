@@ -153,6 +153,9 @@ pub struct Nearest {
     /// By position: within this distance of the entry, no other entry is as close (half the gap to
     /// its nearest neighbour, less a margin far wider than f32 rounding).
     alone: Vec<f32>,
+    /// First sorted position at each integer key, for a narrow partition search.
+    buckets: Vec<u16>,
+    opaque: bool,
 }
 
 impl Nearest {
@@ -166,19 +169,45 @@ impl Nearest {
         }
         // squared gaps in f64, from the f32 coordinates exactly
         let gap = |p: &Color, q: &Color| (0..DIM).map(|k| (p[k] as f64 - q[k] as f64).powi(2)).sum::<f64>();
-        let alone = (0..colors.len())
-            .map(|p| {
-                let nearest = (0..colors.len()).filter(|&q| q != p).map(|q| gap(&colors[p], &colors[q])).fold(f64::MAX, f64::min);
-                // a color c with |c - entry| <= |gap| / 2 · (1 - 1e-3) is at least that much further
-                // from every other entry (triangle inequality), in distance's half-squared units
-                if nearest == f64::MAX {
-                    0.0
-                } else {
-                    (nearest / 8.0 * (1.0 - 1e-3)) as f32
+        let mut gaps = vec![f64::MAX; colors.len()];
+        // Each unordered pair contributes to both nearest-neighbour radii.
+        for p in 0..colors.len() {
+            for q in p + 1..colors.len() {
+                let d = gap(&colors[p], &colors[q]);
+                gaps[p] = gaps[p].min(d);
+                gaps[q] = gaps[q].min(d);
+            }
+        }
+        // Half the gap, squared in distance's units, with a margin for rounding.
+        let alone = gaps.into_iter().map(|g| if g == f64::MAX { 0.0 } else { (g / 8.0 * (1.0 - 1e-3)) as f32 }).collect();
+        let keys: Vec<_> = colors.iter().map(key).collect();
+        let mut pos = 0;
+        let buckets = (Self::LOW..=Self::HIGH)
+            .map(|bound| {
+                while pos < keys.len() && keys[pos] < bound as f32 {
+                    pos += 1;
                 }
+                pos as u16
             })
             .collect();
-        Nearest { keys: colors.iter().map(key).collect(), colors, order, position, alone }
+        let opaque = colors.iter().all(|c| c[..3] == c[3..]);
+        Nearest { keys, colors, order, position, alone, buckets, opaque }
+    }
+
+    const LOW: i32 = -128;
+    const HIGH: i32 = 512;
+
+    fn start(&self, k: f32) -> usize {
+        if !(Self::LOW as f32..Self::HIGH as f32).contains(&k) {
+            return self.keys.partition_point(|&e| e < k);
+        }
+        let bucket = (k.floor() as i32 - Self::LOW) as usize;
+        let mut pos = self.buckets[bucket] as usize;
+        let end = self.buckets[bucket + 1] as usize;
+        while pos < end && self.keys[pos] < k {
+            pos += 1;
+        }
+        pos
     }
 
     /// Palette index and distance; `hint` (a likely answer, e.g. the neighbour's) only speeds it up.
@@ -196,7 +225,8 @@ impl Nearest {
             }
             None => (0, f32::MAX),
         };
-        let start = self.keys.partition_point(|&e| e < k);
+        let start = self.start(k);
+        let opaque = self.opaque && c[..3] == c[3..];
         let (mut lo, mut hi) = (start, start);
         loop {
             let below = lo > 0 && (k - self.keys[lo - 1]).powi(2) < 3.0 * dist;
@@ -205,7 +235,16 @@ impl Nearest {
                 break;
             }
             for p in [below.then(|| lo - 1), above.then_some(hi)].into_iter().flatten() {
-                if let Some(d) = distance_below(c, &self.colors[p], dist) {
+                if opaque {
+                    // The second background repeats the same three squares. Preserve the
+                    // six-term addition order, including its f32 rounding and tie breaks.
+                    let q = &self.colors[p];
+                    let [x, y, z] = [0, 1, 2].map(|i| (c[i] - q[i]) * (c[i] - q[i]));
+                    let d = (x + y + z + x + y + z) * 0.5;
+                    if d < dist {
+                        (best, dist) = (p, d);
+                    }
+                } else if let Some(d) = distance_below(c, &self.colors[p], dist) {
                     (best, dist) = (p, d);
                 }
             }
@@ -296,6 +335,21 @@ mod tests {
                     let (got, want) = (nearest.find(&entry, hint), plain_find(&nearest, &entry, hint));
                     assert_eq!((got.0, got.1.to_bits()), (want.0, want.1.to_bits()));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_distances_and_bucket_edges_match_the_full_search() {
+        let palette: Vec<_> = (0..256).map(|i| to_color(RGBA::new(i as u8, (i * 13) as u8, (i * 7) as u8, 255))).collect();
+        let nearest = Nearest::new(&palette);
+        for i in -135..=520 {
+            for offset in [-0.001, 0.0, 0.001] {
+                let k = i as f32 + offset;
+                assert_eq!(nearest.start(k), nearest.keys.partition_point(|&e| e < k));
+                let c = [k / 3.0; DIM];
+                let (got, want) = (nearest.find(&c, None), plain_find(&nearest, &c, None));
+                assert_eq!((got.0, got.1.to_bits()), (want.0, want.1.to_bits()));
             }
         }
     }

@@ -235,6 +235,58 @@ impl Ssimulacra2Reference {
         }
     }
 
+    /// Compare a tightly packed sRGB RGBX8 image at half the reference dimensions.
+    /// The fourth byte is ignored. Nearest-neighbour doubling and linearization
+    /// share one pass, using the same lookup table as the encoded path.
+    ///
+    /// # Errors
+    /// Requires an opaque, full reference of even dimensions at least 8 by 8,
+    /// a matching input length and a whole-image comparison. Supports cancellation.
+    pub fn compare_rgbx8_2x(
+        &self,
+        bytes: &[u8],
+        config: &Ssimulacra2Config<'_>,
+    ) -> Result<f64, Ssimulacra2Error> {
+        use crate::pipeline::lut8::LINEAR_LUT_U8;
+        config.check_stop()?;
+        let (w, h) = (self.original_width, self.original_height);
+        if w < 8 || h < 8 || w % 2 != 0 || h % 2 != 0 || bytes.len() != w * h {
+            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
+        }
+        if self.cache.has_alpha() || self.cache.is_lean() || config.strip.is_some() {
+            return Err(Ssimulacra2Error::InvalidConfiguration(
+                "2x RGBX8 needs a full opaque reference and no strips",
+            ));
+        }
+        let mut planes = core::array::from_fn(|_| Vec::with_capacity(w * h));
+        let fill = |(c, plane): (usize, &mut Vec<f32>)| {
+            for row in bytes.chunks_exact(w * 2) {
+                let start = plane.len();
+                for pixel in row.chunks_exact(4) {
+                    let value = LINEAR_LUT_U8[pixel[c] as usize];
+                    plane.push(value);
+                    plane.push(value);
+                }
+                plane.extend_from_within(start..);
+            }
+        };
+        #[cfg(feature = "rayon")]
+        {
+            use rayon::prelude::*;
+            planes.par_iter_mut().enumerate().for_each(fill);
+        }
+        #[cfg(not(feature = "rayon"))]
+        planes.iter_mut().enumerate().for_each(fill);
+        self.cache.compare_linear_stack_stop(
+            0,
+            planes,
+            w,
+            h,
+            config.stop.unwrap_or(&enough::Unstoppable),
+            crate::pipeline::Kernel::from_impl(config.impl_type),
+        )
+    }
+
     /// Source width in pixels (as supplied at construction).
     #[must_use]
     pub fn width(&self) -> usize {

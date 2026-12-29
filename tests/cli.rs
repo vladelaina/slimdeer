@@ -151,7 +151,7 @@ fn recurses_into_folders_with_r() {
     let outputs: Vec<String> = String::from_utf8(run.stdout)
         .unwrap()
         .lines()
-        .map(|line| line.split(r#""output": ""#).nth(1).unwrap().split('"').next().unwrap().to_string())
+        .map(|line| line.split(r#""output": ""#).nth(1).unwrap().split('"').next().unwrap().replace(r"\\", "/"))
         .collect();
     assert_eq!(outputs, ["assets/a.min.png", "assets/icons/b.min.PNG", "assets/icons/small/c.min.png"]);
     assert!(!dir.join("assets/.cache/d.min.png").exists());
@@ -196,7 +196,7 @@ fn two_inputs_with_one_output_name_dont_overwrite_each_other() {
     }
     let run = slimdeer(&dir, &["-r", "a", "b", "-d", "dist", "--json"]);
     assert_eq!(run.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&run.stderr).contains("dist/x.png is already a/x.png's output"));
+    assert!(String::from_utf8_lossy(&run.stderr).replace('\\', "/").contains("dist/x.png is already a/x.png's output"));
     assert_eq!(String::from_utf8(run.stdout).unwrap().lines().count(), 1);
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -237,7 +237,7 @@ fn an_output_never_replaces_another_input() {
     fs::write(dir.join("assets/icons/icons/b.png"), sample()).unwrap();
     let run = slimdeer(&dir, &["-r", "assets/icons", "-d", "assets"]);
     assert_eq!(run.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&run.stderr).contains("assets/icons/b.png is another input"));
+    assert!(String::from_utf8_lossy(&run.stderr).replace('\\', "/").contains("assets/icons/b.png is another input"));
     assert_eq!(fs::read(dir.join("assets/icons/b.png")).unwrap(), sample());
     // one file given twice, spelt two ways, is each time its own input
     fs::write(dir.join("a.png"), sample()).unwrap();
@@ -258,7 +258,7 @@ fn outputs_differing_in_case_dont_overwrite_each_other() {
     let run = slimdeer(&dir, &["-r", "a", "b", "-d", "dist"]);
     if ignores_case {
         assert_eq!(run.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&run.stderr).contains("is already a/X.png's output"));
+        assert!(String::from_utf8_lossy(&run.stderr).replace('\\', "/").contains("is already a/X.png's output"));
     } else {
         assert_eq!(run.status.code(), Some(0));
         assert!(is_png(&dir.join("dist/X.png")) && is_png(&dir.join("dist/x.png")));

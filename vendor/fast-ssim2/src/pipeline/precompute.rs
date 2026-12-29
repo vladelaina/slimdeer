@@ -459,87 +459,159 @@ fn dist_scales(
     stop: &dyn enough::Stop,
     kernel: Kernel,
 ) -> Result<Vec<ScaleAggregates>, Ssimulacra2Error> {
+    // A small pyramid fits in memory alongside the reference. Compute its
+    // scales independently and collect in order for the final reduction.
+    #[cfg(feature = "rayon")]
+    let parallel = w * h <= 350_000 && !stop.may_stop();
+    #[cfg(feature = "rayon")]
+    let mut work = Vec::new();
     let mut scales = Vec::with_capacity(refstack.len());
-    for rs in refstack {
+    for (i, rs) in refstack.iter().enumerate() {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        let (lin2_next, _nw, _nh) = downsample_planes(&lin2, w, h);
-        let npix = w * h;
-        let mut xyb2 = lin2;
-        super::xyb_convert(
-            &mut xyb2,
-            npix,
-            super::Opts {
-                kernel,
-                flavor: super::XybFlavor::CubeRoot,
-            },
-        );
-        // Three independent blurs: σ2 = blur(xyb2·xyb2),
-        // σ12 = blur(xyb1·xyb2), μ2 = blur(xyb2).
-        let (sigma2_sq, sigma12, mu2);
+        let next = (i + 1 < refstack.len()).then(|| downsample_planes(&lin2, w, h));
+        #[cfg(feature = "rayon")]
+        if parallel {
+            work.push((rs, lin2));
+        } else {
+            scales.push(dist_scale(rg, rs, lin2, kernel));
+        }
+        #[cfg(not(feature = "rayon"))]
+        scales.push(dist_scale(rg, rs, lin2, kernel));
+        let Some(next) = next else { break };
+        (lin2, w, h) = next;
+    }
+    #[cfg(feature = "rayon")]
+    if parallel {
+        use rayon::prelude::*;
+        scales = work
+            .into_par_iter()
+            .map(|(rs, planes)| dist_scale(rg, rs, planes, kernel))
+            .collect();
+    }
+    Ok(scales)
+}
+
+fn dist_scale(
+    rg: &super::gauss::RecursiveGaussian,
+    rs: &RefScale,
+    mut xyb2: [Vec<f32>; 3],
+    kernel: Kernel,
+) -> ScaleAggregates {
+    let (w, h) = (rs.width, rs.height);
+    let npix = w * h;
+    super::xyb_convert(
+        &mut xyb2,
+        npix,
+        super::Opts {
+            kernel,
+            flavor: super::XybFlavor::CubeRoot,
+        },
+    );
+    // Three independent blurs: σ2 = blur(xyb2·xyb2),
+    // σ12 = blur(xyb1·xyb2), μ2 = blur(xyb2).
+    let (sigma2_sq, sigma12, mu2);
+    #[cfg(feature = "rayon")]
+    {
+        use rayon::prelude::*;
+        let jobs: Vec<(usize, usize)> = (0..3).flat_map(|j| (0..3).map(move |c| (j, c))).collect();
+        let flat: Vec<Vec<f32>> = jobs
+            .into_par_iter()
+            .map(|(j, c)| {
+                let mut o = vec![0f32; npix];
+                let mut t = vec![0f32; npix];
+                match j {
+                    0 => blur_channel(kernel, rg, &xyb2[c], Some(&xyb2[c]), w, h, &mut o, &mut t),
+                    1 => blur_channel(
+                        kernel,
+                        rg,
+                        &rs.xyb1[c],
+                        Some(&xyb2[c]),
+                        w,
+                        h,
+                        &mut o,
+                        &mut t,
+                    ),
+                    _ => blur_channel(kernel, rg, &xyb2[c], None, w, h, &mut o, &mut t),
+                }
+                o
+            })
+            .collect();
+        // slimdeer patch: moved out rather than cloned, which held a second copy of all nine
+        // planes at the peak.
+        let [a0, a1, a2, b0, b1, b2, c0, c1, c2]: [Vec<f32>; 9] = flat.try_into().unwrap();
+        sigma2_sq = [a0, a1, a2];
+        sigma12 = [b0, b1, b2];
+        mu2 = [c0, c1, c2];
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        // slimdeer patch: dropped three planes allocated here and never used.
+        let mut tmp = vec![0f32; npix];
+        let mut run = |a: &[f32], b: Option<&[f32]>| -> Vec<f32> {
+            let mut o = vec![0f32; npix];
+            blur_channel(kernel, rg, a, b, w, h, &mut o, &mut tmp);
+            o
+        };
+        sigma2_sq = [
+            run(&xyb2[0], Some(&xyb2[0])),
+            run(&xyb2[1], Some(&xyb2[1])),
+            run(&xyb2[2], Some(&xyb2[2])),
+        ];
+        sigma12 = [
+            run(&rs.xyb1[0], Some(&xyb2[0])),
+            run(&rs.xyb1[1], Some(&xyb2[1])),
+            run(&rs.xyb1[2], Some(&xyb2[2])),
+        ];
+        mu2 = [
+            run(&xyb2[0], None),
+            run(&xyb2[1], None),
+            run(&xyb2[2], None),
+        ];
+    }
+
+    let (avg_ssim, avg_edgediff) = if kernel == Kernel::Scalar {
+        super::maps::maps_fused(
+            &rs.mu1,
+            &mu2,
+            &rs.sigma1_sq,
+            &sigma2_sq,
+            &sigma12,
+            &rs.xyb1,
+            &xyb2,
+            w,
+            h,
+        )
+    } else {
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
-            let jobs: Vec<(usize, usize)> =
-                (0..3).flat_map(|j| (0..3).map(move |c| (j, c))).collect();
-            let flat: Vec<Vec<f32>> = jobs
+            let parts: Vec<([f64; 2], [f64; 4])> = (0..3)
                 .into_par_iter()
-                .map(|(j, c)| {
-                    let mut o = vec![0f32; npix];
-                    let mut t = vec![0f32; npix];
-                    match j {
-                        0 => {
-                            blur_channel(kernel, rg, &xyb2[c], Some(&xyb2[c]), w, h, &mut o, &mut t)
-                        }
-                        1 => blur_channel(
-                            kernel,
-                            rg,
-                            &rs.xyb1[c],
-                            Some(&xyb2[c]),
-                            w,
-                            h,
-                            &mut o,
-                            &mut t,
-                        ),
-                        _ => blur_channel(kernel, rg, &xyb2[c], None, w, h, &mut o, &mut t),
-                    }
-                    o
+                .map(|c| {
+                    channel_maps(
+                        kernel,
+                        &rs.mu1[c],
+                        &mu2[c],
+                        &rs.sigma1_sq[c],
+                        &sigma2_sq[c],
+                        &sigma12[c],
+                        &rs.xyb1[c],
+                        &xyb2[c],
+                        w,
+                        h,
+                    )
                 })
                 .collect();
-            // slimdeer patch: moved out rather than cloned, which held a second copy of all nine
-            // planes at the peak.
-            let [a0, a1, a2, b0, b1, b2, c0, c1, c2]: [Vec<f32>; 9] = flat.try_into().unwrap();
-            sigma2_sq = [a0, a1, a2];
-            sigma12 = [b0, b1, b2];
-            mu2 = [c0, c1, c2];
+            let (mut so, mut eo) = ([0f64; 6], [0f64; 12]);
+            for c in 0..3 {
+                so[c * 2..c * 2 + 2].copy_from_slice(&parts[c].0);
+                eo[c * 4..c * 4 + 4].copy_from_slice(&parts[c].1);
+            }
+            (so, eo)
         }
         #[cfg(not(feature = "rayon"))]
         {
-            // slimdeer patch: dropped three planes allocated here and never used.
-            let mut tmp = vec![0f32; npix];
-            let mut run = |a: &[f32], b: Option<&[f32]>| -> Vec<f32> {
-                let mut o = vec![0f32; npix];
-                blur_channel(kernel, rg, a, b, w, h, &mut o, &mut tmp);
-                o
-            };
-            sigma2_sq = [
-                run(&xyb2[0], Some(&xyb2[0])),
-                run(&xyb2[1], Some(&xyb2[1])),
-                run(&xyb2[2], Some(&xyb2[2])),
-            ];
-            sigma12 = [
-                run(&rs.xyb1[0], Some(&xyb2[0])),
-                run(&rs.xyb1[1], Some(&xyb2[1])),
-                run(&rs.xyb1[2], Some(&xyb2[2])),
-            ];
-            mu2 = [
-                run(&xyb2[0], None),
-                run(&xyb2[1], None),
-                run(&xyb2[2], None),
-            ];
-        }
-
-        let (avg_ssim, avg_edgediff) = if kernel == Kernel::Scalar {
-            super::maps::maps_fused(
+            simd::maps_fused_simd(
                 &rs.mu1,
                 &mu2,
                 &rs.sigma1_sq,
@@ -550,58 +622,12 @@ fn dist_scales(
                 w,
                 h,
             )
-        } else {
-            #[cfg(feature = "rayon")]
-            {
-                use rayon::prelude::*;
-                let parts: Vec<([f64; 2], [f64; 4])> = (0..3)
-                    .into_par_iter()
-                    .map(|c| {
-                        channel_maps(
-                            kernel,
-                            &rs.mu1[c],
-                            &mu2[c],
-                            &rs.sigma1_sq[c],
-                            &sigma2_sq[c],
-                            &sigma12[c],
-                            &rs.xyb1[c],
-                            &xyb2[c],
-                            w,
-                            h,
-                        )
-                    })
-                    .collect();
-                let (mut so, mut eo) = ([0f64; 6], [0f64; 12]);
-                for c in 0..3 {
-                    so[c * 2..c * 2 + 2].copy_from_slice(&parts[c].0);
-                    eo[c * 4..c * 4 + 4].copy_from_slice(&parts[c].1);
-                }
-                (so, eo)
-            }
-            #[cfg(not(feature = "rayon"))]
-            {
-                simd::maps_fused_simd(
-                    &rs.mu1,
-                    &mu2,
-                    &rs.sigma1_sq,
-                    &sigma2_sq,
-                    &sigma12,
-                    &rs.xyb1,
-                    &xyb2,
-                    w,
-                    h,
-                )
-            }
-        };
-        scales.push(ScaleAggregates {
-            avg_ssim,
-            avg_edgediff,
-        });
-        lin2 = lin2_next;
-        w = rs.width.div_ceil(2);
-        h = rs.height.div_ceil(2);
+        }
+    };
+    ScaleAggregates {
+        avg_ssim,
+        avg_edgediff,
     }
-    Ok(scales)
 }
 
 /// One channel's `SSIMMap` pair and `EdgeDiffMap` quad, with the kernels the whole-image
@@ -628,13 +654,24 @@ fn channel_maps(
     #[cfg(feature = "rayon")]
     {
         let opp = 1.0 / (w * h) as f64;
-        let (mut s0, mut s1) = (0f64, 0f64);
-        incant!(
-            simd::ssim_map_inner(mu1, mu2, s11, s22, s12, &mut s0, &mut s1),
-            [v3, neon, wasm128, scalar]
-        );
-        let mut e = [0f64; 4];
-        simd::edge_sums_fast(0, h, w, img1, mu1, img2, mu2, &mut e);
+        let ssim = || {
+            let (mut s0, mut s1) = (0f64, 0f64);
+            incant!(
+                simd::ssim_map_inner(mu1, mu2, s11, s22, s12, &mut s0, &mut s1),
+                [v3, neon, wasm128, scalar]
+            );
+            (s0, s1)
+        };
+        let edges = || {
+            let mut e = [0f64; 4];
+            simd::edge_sums_fast(0, h, w, img1, mu1, img2, mu2, &mut e);
+            e
+        };
+        let ((s0, s1), e) = if w * h >= 30_000 {
+            rayon::join(ssim, edges)
+        } else {
+            (ssim(), edges())
+        };
         (
             [opp * s0, (opp * s1).sqrt().sqrt()],
             [

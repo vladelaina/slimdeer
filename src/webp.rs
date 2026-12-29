@@ -30,7 +30,7 @@ use rgb::{ComponentBytes, FromSlice};
 use crate::codec::{self, Error};
 use crate::par;
 use crate::quality::{self, Found, Tried};
-use crate::search::{Scorer, AUTO_CAP};
+use crate::search::{Scorer, WebpSearch, AUTO_CAP};
 use crate::{Compressed, Settings, WebpOptions, RGBA};
 
 /// The first guess at the quality that reaches the target, without a reference to go by: targets
@@ -87,6 +87,7 @@ pub struct CompressedWebp {
 
 /// Where the time went, in milliseconds (zeros when Settings::clock is None). The lossy search runs
 /// alongside the PNG search for the reference's target, when there is one: `lossy` is them both.
+/// On small images the reference probe can overlap the initial PNG search.
 /// For a JPEG, `png` is decoding it.
 #[derive(Default)]
 pub struct Profile {
@@ -137,13 +138,21 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     let options = settings.webp;
     let mut profile = Profile::default();
     let t = tick();
-    // the PNG search, and alongside it the lossy files' YUV and compressed alpha plane (on images up
-    // to PARALLEL_PIXELS: memory)
-    let png_search = || crate::compress_decoded(input, &bitmap, settings).map_err(|e| e.to_string());
+    // The same full-resolution reference serves both PNG targets and the lossy search.
+    let mut search = WebpSearch::new(input, &bitmap, settings)?;
+    let shared = search.scorer();
+    let reference_quality = options.reference_quality.filter(|_| settings.target.is_none());
+    let early = shared.is_some() && cfg!(feature = "parallel");
     let alpha_effort = if w * h > PARALLEL_PIXELS { options.large_alpha_effort } else { options.method };
-    let lossy_source = || Lossies::new(&bitmap.pixels, w, h, options, alpha_effort).map_err(|e| e.to_string());
+    let mut png_search = || search.compress(settings).map_err(|e| e.to_string());
+    let lossy_source = || -> Result<_, String> {
+        let lossies = Lossies::new(&bitmap.pixels, w, h, options, alpha_effort, shared).map_err(|e| e.to_string())?;
+        let start = tick();
+        let probe = reference_quality.filter(|_| early).map(|q| lossies.probe(q).map_err(|e| e.to_string()));
+        Ok((lossies, probe, tick() - start))
+    };
     let (png, lossies) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_source) } else { (png_search(), lossy_source()) };
-    let (mut png, lossies) = (png?, lossies?);
+    let (mut png, (lossies, probe, probe_ms)) = (png?, lossies?);
     profile.png = tick() - t;
 
     let t = tick();
@@ -153,9 +162,14 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     let t = tick();
     let (mut known, mut reference, mut target, mut estimate) = (Vec::new(), None, png.report.target, FIRST_QUALITY);
     let (mut fallback, mut again) = (None, false);
-    if let (None, Some(quality)) = (settings.target, options.reference_quality) {
+    if let Some(quality) = reference_quality {
         // TinyPNG's file: libwebp's own settings, whatever the search's
-        let probe = lossies.tries(&[quality as u32], libwebp::Tuning::default())?.remove(0);
+        let probe = if let Some(result) = probe {
+            profile.reference = probe_ms;
+            result?
+        } else {
+            lossies.probe(quality)?
+        };
         reference = Some((probe.quality, probe.score, probe.size, lossless.file.len()));
         if probe.size < lossless.file.len() {
             // TinyPNG would ship the lossy file: its quality is the target, for a palette too
@@ -171,17 +185,16 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
             fallback = Some(probe);
         }
     }
-    profile.reference = tick() - t;
+    profile.reference += tick() - t;
 
     let t = tick();
     // where the palette misses the target, no size can rule lossy out; the palette made again for
     // a lower target (alongside) is smaller still, so this one's size bounds the search safely
     let limit = if lossless.score >= target { lossless.file.len() } else { usize::MAX };
-    let png_search = || {
-        again.then(|| crate::compress_decoded(input, &bitmap, &Settings { target: Some(target), ..settings.clone() }).map_err(|e| e.to_string())).transpose()
-    };
+    let mut png_search = || again.then(|| search.compress(&Settings { target: Some(target), ..settings.clone() }).map_err(|e| e.to_string())).transpose();
     let lossy_search = || lossies.search(target, limit, estimate, known, tuning(&options)).map_err(|e| e.to_string());
     let (png_again, found) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_search) } else { (png_search(), lossy_search()) };
+    drop(search);
     let found = found?;
     if let Some(again) = png_again? {
         png = again;
@@ -244,7 +257,7 @@ fn photo_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp, Error
     let photo = crate::jpeg::decode(input)?;
     let (pixels, w, h) = crate::jpeg::oriented(photo.pixels, photo.width, photo.height, photo.orientation);
     let icc = photo.icc.filter(|icc| !crate::jpeg::is_srgb(icc));
-    let lossies = Lossies::new(&pixels, w, h, options, options.method)?;
+    let lossies = Lossies::new(&pixels, w, h, options, options.method, None)?;
     drop(pixels);
     profile.png = tick() - t;
 
@@ -287,8 +300,17 @@ impl Lossless {
     fn of(png: &Compressed, w: usize, h: usize) -> Result<Self, Error> {
         let score = if matches!(png.outcome, "hit" | "miss") { png.report.score } else { 100.0 };
         let mut lossless = Lossless { file: Vec::new(), level: 0, score };
-        for level in FAST_LEVELS {
-            lossless.try_level(png, w, h, level)?;
+        let pixels = codec::decode(&png.png)?.pixels;
+        let encode = |&level: &u8| libwebp::encode_lossless(pixels.as_bytes(), w, h, level);
+        if cfg!(feature = "parallel") && w * h <= crate::PREVIEW_PIXELS {
+            // Keep level order on ties, independent of completion order.
+            for (level, file) in FAST_LEVELS.into_iter().zip(par::map(&FAST_LEVELS, encode)) {
+                lossless.consider(file?, level);
+            }
+        } else {
+            for level in FAST_LEVELS {
+                lossless.consider(encode(&level)?, level);
+            }
         }
         Ok(lossless)
     }
@@ -297,10 +319,14 @@ impl Lossless {
     fn try_level(&mut self, png: &Compressed, w: usize, h: usize, level: u8) -> Result<(), Error> {
         let pixels = codec::decode(&png.png)?.pixels;
         let file = libwebp::encode_lossless(pixels.as_bytes(), w, h, level)?;
+        self.consider(file, level);
+        Ok(())
+    }
+
+    fn consider(&mut self, file: Vec<u8>, level: u8) {
         if self.file.is_empty() || file.len() < self.file.len() {
             (self.file, self.level) = (file, level);
         }
-        Ok(())
     }
 }
 
@@ -356,9 +382,16 @@ struct Lossies {
 }
 
 impl Lossies {
-    fn new(pixels: &[RGBA], w: usize, h: usize, options: WebpOptions, alpha_effort: u8) -> Result<Self, Error> {
+    fn probe(&self, quality: u8) -> Result<Lossy, Error> {
+        Ok(self.tries(&[quality as u32], libwebp::Tuning::default())?.remove(0))
+    }
+
+    fn new(pixels: &[RGBA], w: usize, h: usize, options: WebpOptions, alpha_effort: u8, scorer: Option<Scorer>) -> Result<Self, Error> {
         let source = libwebp::Source::new(pixels.as_bytes(), w, h, options.sharp_yuv)?;
-        let scorer = Scorer::new(pixels, w, h)?;
+        let scorer = match scorer {
+            Some(scorer) => scorer,
+            None => Scorer::new(pixels, w, h)?,
+        };
         let raw_alpha = pixels.iter().any(|p| p.a < 255);
         let mut lossies = Lossies { source, scorer, raw_alpha, alpha: None, options };
         if raw_alpha {
@@ -535,7 +568,7 @@ mod tests {
         let vp8 = |file: &[u8]| riff_chunks(file).find(|(k, _)| k == b"VP8 ").unwrap().1.to_vec();
         let options = WebpOptions::default();
         for alpha_effort in [options.method, options.large_alpha_effort] {
-            let lossies = Lossies::new(&pixels, 120, 70, options, alpha_effort).unwrap();
+            let lossies = Lossies::new(&pixels, 120, 70, options, alpha_effort, None).unwrap();
             for (quality, tuning) in [(30, tuning(&options)), (75, libwebp::Tuning::default()), (95, tuning(&options))] {
                 let shipped = lossies.finished(lossies.tries(&[quality], tuning).unwrap().remove(0));
                 let direct = libwebp::encode_lossy(pixels.as_bytes(), 120, 70, &lossies.settings(quality, tuning, true)).unwrap();

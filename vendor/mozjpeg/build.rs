@@ -11,17 +11,15 @@ fn main() {
     let wasm = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32";
     let clib = PathBuf::from(env::var("DEP_SLIMDEER_CLIB_INCLUDE").unwrap());
     let mut build = cc::Build::new();
-    build
-        .include(root.join("config"))
-        .include(root.join("mozjpeg"))
-        .define("NO_GETENV", None)
-        .define("NO_PUTENV", None)
-        .define("NDEBUG", None)
-        // clang fuses a * b + c where the target has FMA (arm64), and a fused result differs
-        .flag("-ffp-contract=off")
-        .flag("-include")
-        .flag(clib.join("slimdeer_clib.h").to_str().unwrap())
-        .warnings(false);
+    build.include(root.join("config")).include(root.join("mozjpeg")).define("NO_GETENV", None).define("NO_PUTENV", None).define("NDEBUG", None).warnings(false);
+    // Include our math shims before every source file. MSVC uses /FI and disables
+    // implicit multiply-add contraction under /fp:precise.
+    let header = clib.join("slimdeer_clib.h");
+    if build.get_compiler().is_like_msvc() {
+        build.flag("/fp:precise").flag(format!("/FI{}", header.display()));
+    } else {
+        build.flag("-ffp-contract=off").flag("-include").flag(header.to_str().unwrap());
+    }
     if wasm {
         build.include(env::var("DEP_SLIMDEER_CLIB_LIBC").unwrap()).flag("-ffreestanding");
     }

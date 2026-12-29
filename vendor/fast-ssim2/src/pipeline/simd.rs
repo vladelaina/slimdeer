@@ -33,7 +33,6 @@ use enough::Stop;
 const STOP_ROW_STRIDE: usize = 1 << 10;
 /// Column-block iterations between `stop` polls in the vertical pass
 /// (each block processes 8 columns × full height).
-#[cfg(not(feature = "rayon"))]
 const STOP_COL_STRIDE: usize = 128;
 /// Pixels between `stop` polls inside `maps_fused_simd_stop`.
 const MAPS_SIMD_STOP_STRIDE: usize = 1 << 21;
@@ -389,6 +388,22 @@ fn planes_to_positive_xyb_hi_inner(token: Token, p0: &mut [f32], p1: &mut [f32],
 /// SIMD `planes_to_positive_xyb` — bit-identical to the scalar version.
 pub fn planes_to_positive_xyb_simd(p: &mut [Vec<f32>; 3]) {
     let [p0, p1, p2] = &mut *p;
+    // Keep SIMD lane groups intact. Only the last block has a scalar tail.
+    #[cfg(feature = "rayon")]
+    if p0.len() >= 32_768 {
+        use rayon::prelude::*;
+        const BLOCK: usize = 16_384;
+        p0.par_chunks_mut(BLOCK)
+            .zip(p1.par_chunks_mut(BLOCK))
+            .zip(p2.par_chunks_mut(BLOCK))
+            .for_each(|((p0, p1), p2)| {
+                incant!(
+                    planes_to_positive_xyb_inner(p0, p1, p2),
+                    [v3, neon, wasm128, scalar]
+                );
+            });
+        return;
+    }
     incant!(
         planes_to_positive_xyb_inner(p0, p1, p2),
         [v3, neon, wasm128, scalar]
@@ -699,6 +714,11 @@ pub(crate) fn fast_gaussian_simd_stop(
         use rayon::prelude::*;
         tmp[..rows8 * width]
             .par_chunks_exact_mut(width * 8)
+            .with_min_len(if width * height < 16_384 {
+                height.max(1)
+            } else {
+                8
+            })
             .enumerate()
             .try_for_each(|(block, chunk)| {
                 stop.check()?;
@@ -745,13 +765,16 @@ pub(crate) fn fast_gaussian_simd_stop(
     // runs down its own columns — fully independent — but writes land
     // strided inside `out`, so the blocks can't borrow disjoint slices
     // (and `forbid(unsafe_code)` rules out a shared-mutable split).
-    // Under `rayon` each block computes into private scratch
+    // With rayon on large planes each block computes into private scratch
     // (out_off=0, out_stride=8 → contiguous) and a parallel scatter
     // copies the row strips into place. Bit-identical: same inner call,
     // same column writes, different intermediate buffer.
     let cols8 = width / 8 * 8;
+    // Small planes already run in parallel across channels and scales.
+    // Write those columns directly, without allocating and scattering blocks.
+    let direct = !cfg!(feature = "rayon") || width * height <= 350_000;
     #[cfg(feature = "rayon")]
-    {
+    if !direct {
         use rayon::prelude::*;
         let nblocks = cols8 / 8;
         let block_outs: Vec<Vec<f32>> = (0..nblocks)
@@ -777,26 +800,24 @@ pub(crate) fn fast_gaussian_simd_stop(
                 }
             });
     }
-    #[cfg(not(feature = "rayon"))]
-    for x0 in (0..cols8).step_by(8) {
-        if x0 & (STOP_COL_STRIDE - 1) == 0 {
-            stop.check()?;
+    if direct {
+        for x0 in (0..cols8).step_by(8) {
+            if x0 & (STOP_COL_STRIDE - 1) == 0 {
+                stop.check()?;
+            }
+            incant!(
+                fast_gaussian_vertical_x8_inner(rg, tmp, width, height, x0, out, x0, width),
+                [v3, neon, wasm128, scalar]
+            )
         }
-        incant!(
-            fast_gaussian_vertical_x8_inner(rg, tmp, width, height, x0, out, x0, width),
-            [v3, neon, wasm128, scalar]
-        )
     }
     if cols8 < width {
-        rg.fast_gaussian_vertical_1d(
+        rg.fast_gaussian_vertical_columns(
+            cols8,
             width,
             height,
-            |r, x| if x >= cols8 { tmp[r * width + x] } else { 0.0 },
-            &mut |r, x, v| {
-                if x >= cols8 {
-                    out[r * width + x] = v;
-                }
-            },
+            |r, x| tmp[r * width + x],
+            &mut |r, x, v| out[r * width + x] = v,
         );
     }
     Ok(())

@@ -105,24 +105,52 @@ fn smooth_map(contrast: &[f32], w: usize, h: usize) -> Vec<bool> {
     out
 }
 
+/// Source-only maps used both by the feedback pass and by every dither level.
+/// The caller only retains them for small still images.
+pub(crate) struct Prepared {
+    pub(crate) src: Vec<Color>,
+    contrast: Vec<f32>,
+    smooth: Vec<bool>,
+    dithered: Vec<bool>,
+}
+
+impl Prepared {
+    pub fn new(pixels: &[RGBA], w: usize, h: usize) -> Self {
+        Self::prepare(pixels, w, h, true)
+    }
+
+    fn prepare(pixels: &[RGBA], w: usize, h: usize, may_dither: bool) -> Self {
+        // Colors repeat (runs, flat areas): convert each run once, and look up a pixel that takes no
+        // error by its color.
+        let mut src: Vec<Color> = vec![[0.0; DIM]; pixels.len()];
+        par::fill(&mut src, par::CHUNK, |offset, chunk| {
+            for i in 0..chunk.len() {
+                let k = offset + i;
+                chunk[i] = if i > 0 && pixels[k - 1] == pixels[k] { chunk[i - 1] } else { to_color(pixels[k]) };
+            }
+        });
+        let contrast = contrast_map(pixels, &src, w, h);
+        let smooth = smooth_map(&contrast, w, h);
+        let dithered = if may_dither || smooth.contains(&true) { ditherable(pixels, w, h) } else { Vec::new() };
+        Self { src, contrast, smooth, dithered }
+    }
+}
+
 /// Palette indices for `pixels`: serpentine Floyd–Steinberg diffusing a share of each error
 /// (`dither`, at least SMOOTH_DITHER in smooth gradients; damped where contrast is high, capped at
 /// MAX_ERROR) among the pixels `ditherable` picks, or the nearest entry where that share is 0.
-pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32) -> Vec<u8> {
+pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32, prepared: Option<&Prepared>) -> Vec<u8> {
     let pal: Vec<Color> = palette.iter().map(|&c| to_color(c)).collect();
     let nearest = Nearest::new(&pal);
     let mut out = vec![0u8; pixels.len()];
-    // Colors repeat (runs, flat areas): convert each run once, and look up a pixel that takes no
-    // error by its color.
-    let mut src: Vec<Color> = vec![[0.0; DIM]; pixels.len()];
-    par::fill(&mut src, par::CHUNK, |offset, chunk| {
-        for i in 0..chunk.len() {
-            let k = offset + i;
-            chunk[i] = if i > 0 && pixels[k - 1] == pixels[k] { chunk[i - 1] } else { to_color(pixels[k]) };
+    let local;
+    let Prepared { src, contrast, smooth, dithered } = match prepared {
+        Some(maps) => maps,
+        None => {
+            local = Prepared::prepare(pixels, w, h, dither > 0.0);
+            &local
         }
-    });
-    let contrast = contrast_map(pixels, &src, w, h);
-    let smooth = smooth_map(&contrast, w, h);
+    };
     if dither <= 0.0 && !smooth.contains(&true) {
         for (k, part) in par::chunked(pixels, |_, chunk| {
             let mut cache: HashMap<RGBA, u8> = HashMap::new();
@@ -146,7 +174,6 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32)
         }
         return out;
     }
-    let dithered = ditherable(pixels, w, h);
     let top = 255.0;
     par::fill(&mut out, BAND * w, |offset, band| {
         let y0 = offset / w;
@@ -176,7 +203,7 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32)
                 };
                 hint = Some(j);
                 band[k - offset] = j;
-                if d < DEAD_ZONE * DEAD_ZONE && !smooth[k] {
+                if !smooth[k] && (dither == 0.0 || d < DEAD_ZONE * DEAD_ZONE) {
                     continue;
                 }
                 let strength = if smooth[k] { dither.max(SMOOTH_DITHER) } else { dither * damping(contrast[k]) };

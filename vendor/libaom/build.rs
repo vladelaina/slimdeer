@@ -45,11 +45,15 @@ fn main() {
         .define("SLIMDEER_STILL", "1")
         // libaom at -O0 (a debug build's) is tens of times slower; the bytes are the same at any level
         .opt_level(3)
-        // clang fuses a * b + c where the target has FMA (arm64), and a fused result differs
-        .flag("-ffp-contract=off")
-        .flag("-include")
-        .flag(clib.join("slimdeer_clib.h").to_str().unwrap())
         .warnings(false);
+    // Include our math shims before every source file. MSVC uses /FI and disables
+    // implicit multiply-add contraction under /fp:precise.
+    let header = clib.join("slimdeer_clib.h");
+    if build.get_compiler().is_like_msvc() {
+        build.flag("/fp:precise").flag(format!("/FI{}", header.display()));
+    } else {
+        build.flag("-ffp-contract=off").flag("-include").flag(header.to_str().unwrap());
+    }
     if wasm {
         // no C library: vendor/clib's headers and functions stand in for one; and SIMDe's arm_neon.h
         // for the compiler's, on SIMD128

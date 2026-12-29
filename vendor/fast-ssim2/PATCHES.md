@@ -50,3 +50,10 @@ bit-identical scores:
    search spent 44 s scoring (5.5 s natively), now 12 s, and its PNG output takes 23 s instead of
    56 s. Scores are bit-identical (natively, on 96 image pairs with alpha, the 24 MP one included) and
    so are slimdeer's files (its tests, the web samples and the cut-out, browser against native).
+
+7. Single-image comparisons reuse the linear RGB lookup table when doubling opaque RGBX8
+   pixels. Small reference comparisons split independent scales, channels and map pairs across
+   rayon workers and retain the original order of reductions. Larger or cancellable comparisons
+   still stream scales. Small planes avoid nested row jobs and write SIMD vertical blocks directly
+   to the output. Only the remaining columns use the scalar recurrence. XYB chunks end on SIMD
+   lane boundaries. The last scale skips the unused downsample.
