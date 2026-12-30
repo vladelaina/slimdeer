@@ -271,11 +271,14 @@ impl Ssimulacra2Reference {
         let fill = |(channel, plane): (usize, &mut Vec<f32>)| {
             const BLOCK: usize = 16384;
             let linear = |p: &[u8]| LINEAR_LUT_U8[p[channel] as usize];
-            let palette: Vec<_> = if indices.is_some() {
-                bytes.chunks_exact(4).map(linear).collect()
-            } else {
-                Vec::new()
-            };
+            // Validation above still rejects indices outside the real palette.
+            // A full byte table lets the inner loop index it unconditionally.
+            let mut palette = [0.0; 256];
+            if indices.is_some() {
+                for (slot, pixel) in palette.iter_mut().zip(bytes.chunks_exact(4)) {
+                    *slot = linear(pixel);
+                }
+            }
             let convert = |(block, dst): (usize, &mut [f32])| {
                 let start = block * BLOCK;
                 if let Some(ids) = indices {

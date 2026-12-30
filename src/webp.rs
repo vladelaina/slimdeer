@@ -26,7 +26,9 @@
 //! even where it is bigger than the JPEG, since WebP is what was asked for.
 
 mod early;
+mod lossless;
 use early::Early;
+use lossless::Lossless;
 use rgb::{ComponentBytes, FromSlice};
 
 use crate::codec::{self, Error};
@@ -145,18 +147,18 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     let reference_quality = options.reference_quality.filter(|_| settings.target.is_none());
     let early = cfg!(feature = "parallel") && (shared.is_some() || w * h <= par::WORKING_PIXELS);
     let alpha_effort = if w * h > PARALLEL_PIXELS { options.large_alpha_effort } else { options.method };
-    let mut png_search = || search.compress(settings).map_err(|e| e.to_string());
+    let mut png_search = || search.compress_ahead(settings, Lossless::prepare).map_err(|e| e.to_string());
     let lossy_source = || -> Result<_, String> {
         let lossies = Lossies::new(&bitmap.pixels, w, h, options, alpha_effort, shared).map_err(|e| e.to_string())?;
         let ahead = if early { Early::prepare(&lossies, reference_quality, tick) } else { Early::default() };
         Ok((lossies, ahead))
     };
     let (png, lossies) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_source) } else { (png_search(), lossy_source()) };
-    let (mut png, (lossies, Early { probe, probe_ms, rounds })) = (png?, lossies?);
+    let ((mut png, prepared), (lossies, Early { probe, probe_ms, rounds })) = (png?, lossies?);
     profile.png = tick() - t;
 
     let t = tick();
-    let mut lossless = Lossless::of(&png, w, h)?;
+    let mut lossless = Lossless::of(&png, prepared)?;
     profile.lossless = tick() - t;
 
     let t = tick();
@@ -198,7 +200,7 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     let found = found?;
     if let Some(again) = png_again? {
         png = again;
-        lossless = Lossless::of(&png, w, h)?;
+        lossless = Lossless::of(&png, None)?;
     }
     // the lossless file falls short where the PNG search missed the target (or ran for a higher
     // one); if no lossy file reaches it either, the closest one does better than the palette
@@ -286,48 +288,6 @@ fn photo_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp, Error
         reference: None,
         profile,
     })
-}
-
-/// The lossless candidate: a PNG's pixels as lossless WebP.
-struct Lossless {
-    file: Vec<u8>,
-    level: u8,
-    /// The PNG's pixels are the source's, unchanged, unless it is a palette the search picked.
-    score: f64,
-}
-
-impl Lossless {
-    fn of(png: &Compressed, w: usize, h: usize) -> Result<Self, Error> {
-        let score = if matches!(png.outcome, "hit" | "miss") { png.report.score } else { 100.0 };
-        let mut lossless = Lossless { file: Vec::new(), level: 0, score };
-        let pixels = codec::decode(&png.png)?.pixels;
-        let encode = |&level: &u8| libwebp::encode_lossless(pixels.as_bytes(), w, h, level);
-        if cfg!(feature = "parallel") && w * h <= par::WORKING_PIXELS {
-            // Keep level order on ties, independent of completion order.
-            for (level, file) in FAST_LEVELS.into_iter().zip(par::map(&FAST_LEVELS, encode)) {
-                lossless.consider(file?, level);
-            }
-        } else {
-            for level in FAST_LEVELS {
-                lossless.consider(encode(&level)?, level);
-            }
-        }
-        Ok(lossless)
-    }
-
-    /// Keeps the file at this level if it is smaller.
-    fn try_level(&mut self, png: &Compressed, w: usize, h: usize, level: u8) -> Result<(), Error> {
-        let pixels = codec::decode(&png.png)?.pixels;
-        let file = libwebp::encode_lossless(pixels.as_bytes(), w, h, level)?;
-        self.consider(file, level);
-        Ok(())
-    }
-
-    fn consider(&mut self, file: Vec<u8>, level: u8) {
-        if self.file.is_empty() || file.len() < self.file.len() {
-            (self.file, self.level) = (file, level);
-        }
-    }
 }
 
 /// A WebP file as RGBA, decoded as browsers decode it.

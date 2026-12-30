@@ -3,11 +3,10 @@
 //! worker to initialize a cache while running nested Rayon tasks.
 use super::{
     cuts::Cuts,
-    histogram::{convert_counts, entries, histogram, sort_counts},
+    histogram::{convert_counts, entries, histogram, pixel_ids, sort_counts},
     kmeans, median_cut, online, Color, Entry, MAX_ENTRIES, PLAIN,
 };
 use crate::{par, remap, RGBA};
-use std::collections::HashMap;
 
 pub(crate) struct Prepared {
     pub maps: remap::Prepared,
@@ -36,17 +35,10 @@ impl Prepared {
 
     pub fn new(pixels: &[RGBA], w: usize, h: usize, use_wu: bool) -> Self {
         debug_assert!(pixels.len() <= Self::MAX_PIXELS && pixels.iter().all(|p| p.a == 255));
-        let maps = remap::Prepared::new(pixels, w, h);
-        let mut counts = histogram(pixels, None);
+        let (maps, mut counts) = par::join(|| remap::Prepared::new(pixels, w, h), || histogram(pixels, None));
         let (entries, ids) = if counts.len() <= MAX_ENTRIES {
             sort_counts(&mut counts);
-            let lookup: HashMap<_, _> = counts.iter().enumerate().map(|(i, e)| (e.0, i as u32)).collect();
-            let mut ids = vec![0; pixels.len()];
-            par::fill(&mut ids, 8192, |start, part| {
-                for (dst, p) in part.iter_mut().zip(&pixels[start..]) {
-                    *dst = lookup[p];
-                }
-            });
+            let ids = pixel_ids(pixels, &counts);
             (convert_counts(&counts), ids)
         } else {
             (entries(counts), Vec::new())
@@ -116,6 +108,15 @@ impl Prepared {
             run += weight as f32;
         }
         totals[last as usize] += run;
+        // Every entry came from at least one pixel. A positive weight
+        // everywhere leaves the order and length of the histogram intact.
+        if !weights.contains(&0) {
+            let mut entries = self.entries.clone();
+            for (entry, weight) in entries.iter_mut().zip(totals) {
+                entry.1 = weight;
+            }
+            return entries;
+        }
         self.entries.iter().zip(totals).filter_map(|(&(color, _), weight)| (weight > 0.).then_some((color, weight))).collect()
     }
 }
@@ -124,6 +125,18 @@ impl Prepared {
 mod tests {
     use super::*;
     use crate::palette::{wu_palette, SEARCH};
+
+    #[test]
+    fn weighted_histograms_keep_or_remove_zero_weight_colors() {
+        let pixels: Vec<_> = (0..1024).map(|i| RGBA::new((i * 193) as u8, 10, 20, 255)).collect();
+        let prepared = Prepared::new(&pixels, 32, 32, false);
+        for low in [0, 1] {
+            let weights: Vec<_> = pixels.iter().map(|p| p.r.max(low)).collect();
+            let mut counts = histogram(&pixels, Some(&weights));
+            sort_counts(&mut counts);
+            assert_eq!(prepared.weighted_entries(&weights), convert_counts(&counts));
+        }
+    }
 
     #[test]
     fn cached_palettes_match_fresh_cuts_and_feedback() {

@@ -8,10 +8,18 @@
 #error The filter statistics require the 7-tap SSIM kernel.
 #endif
 
+#ifdef SLIMDEER_FILTER_AVX2
+#include "filter_ssim_avx2.h"
+extern int slimdeer_webp_has_avx2(void);
+#endif
+
+typedef void (*ScorePlaneFunc)(const uint8_t*, const uint8_t*, int, int, double*);
+
 typedef struct {
   uint8_t previous[YUV_SIZE_ENC];
   double y[100], u[36], v[36], sum;
   int valid;
+  ScorePlaneFunc score;
 } FilterSSIM;
 
 static int SamePlane(const uint8_t* a, const uint8_t* b, int size) {
@@ -77,9 +85,15 @@ static double GetMBSSIM(FilterSSIM* cache, const uint8_t* a, const uint8_t* b) {
   double sum = 0.;
   int x, y;
   if (same_y && same_u && same_v) return cache->sum;
-  if (!same_y) ScorePlane(a + Y_OFF_ENC, b + Y_OFF_ENC, 16, 3, cache->y);
-  if (!same_u) ScorePlane(a + U_OFF_ENC, b + U_OFF_ENC, 8, 1, cache->u);
-  if (!same_v) ScorePlane(a + V_OFF_ENC, b + V_OFF_ENC, 8, 1, cache->v);
+  if (!cache->valid) {
+    cache->score = ScorePlane;
+#ifdef SLIMDEER_FILTER_AVX2
+    if (slimdeer_webp_has_avx2()) cache->score = ScorePlaneAVX2;
+#endif
+  }
+  if (!same_y) cache->score(a + Y_OFF_ENC, b + Y_OFF_ENC, 16, 3, cache->y);
+  if (!same_u) cache->score(a + U_OFF_ENC, b + U_OFF_ENC, 8, 1, cache->u);
+  if (!same_v) cache->score(a + V_OFF_ENC, b + V_OFF_ENC, 8, 1, cache->v);
   for (x = 0; x < 100; ++x) sum += cache->y[x];
   for (x = 0; x < 6; ++x) {
     for (y = 0; y < 6; ++y) {

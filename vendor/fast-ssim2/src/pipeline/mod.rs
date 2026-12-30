@@ -368,16 +368,15 @@ pub fn downsample_planes(
     // Per-(channel,row-group) writes are disjoint — parallel when rayon
     // is on; the per-pixel math is identical either way.
     let fill = |c: usize, oy: usize, row: &mut [f32]| {
-        for (ox, o) in row.iter_mut().enumerate() {
-            let x0 = (2 * ox).min(width - 1);
-            let x1 = (2 * ox + 1).min(width - 1);
-            let y0 = (2 * oy).min(height - 1);
-            let y1 = (2 * oy + 1).min(height - 1);
-            *o = (p[c][y0 * width + x0]
-                + p[c][y0 * width + x1]
-                + p[c][y1 * width + x0]
-                + p[c][y1 * width + x1])
-                * 0.25;
+        let y = 2 * oy;
+        let a = &p[c][y * width..][..width];
+        let b = &p[c][(y + 1).min(height - 1) * width..][..width];
+        for ((out, x), z) in row.iter_mut().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
+            *out = (x[0] + x[1] + z[0] + z[1]) * 0.25;
+        }
+        if width % 2 != 0 {
+            let (x, z) = (a[width - 1], b[width - 1]);
+            row[nw - 1] = (x + x + z + z) * 0.25;
         }
     };
     #[cfg(feature = "rayon")]
@@ -386,6 +385,7 @@ pub fn downsample_planes(
         out.par_iter_mut().enumerate().for_each(|(c, plane)| {
             plane
                 .par_chunks_mut(nw)
+                .with_min_len(16)
                 .enumerate()
                 .for_each(|(oy, row)| fill(c, oy, row));
         });

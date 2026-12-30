@@ -82,7 +82,7 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
     }
     // Prepared maps come from opaque stills. With opaque entries too,
     // the error over both backgrounds is identical, including in gradients.
-    if prepared.is_some() && dither == 0. && palette.iter().all(|p| p.a == 255) {
+    if prepared.is_some() && palette.iter().all(|p| p.a == 255) {
         diffuse::<3>(pixels, w, &pal, &nearest, maps, dither, &mut out);
     } else {
         diffuse::<DIM>(pixels, w, &pal, &nearest, maps, dither, &mut out);
@@ -170,16 +170,23 @@ pub fn prefer_neighbours(pixels: &[RGBA], palette: &[RGBA], indices: &mut [u8], 
 }
 
 fn smooth_indices(pixels: &[RGBA], palette: &[RGBA], indices: &mut [u8], w: usize, delta: u32, difference: impl Fn(RGBA, RGBA) -> u32) {
-    for k in 0..indices.len() {
-        let current = indices[k];
-        let neighbours = [(k % w != 0).then(|| indices[k - 1]), (k >= w).then(|| indices[k - w])];
-        if neighbours.contains(&Some(current)) {
-            continue;
-        }
-        let limit = difference(pixels[k], palette[current as usize]) + delta;
-        let best = neighbours.into_iter().flatten().map(|i| (difference(pixels[k], palette[i as usize]), i)).filter(|&(d, _)| d <= limit).min();
-        if let Some((_, i)) = best {
-            indices[k] = i;
+    for start in (0..indices.len()).step_by(w) {
+        for k in start..(start + w).min(indices.len()) {
+            let current = indices[k];
+            let left = (k > start).then(|| indices[k - 1]);
+            let above = (start > 0).then(|| indices[k - w]);
+            if left == Some(current) || above == Some(current) {
+                continue;
+            }
+            let rank = |i: u8| (difference(pixels[k], palette[i as usize]), i);
+            let best = match (left, above) {
+                (Some(a), Some(b)) => rank(a).min(rank(b)),
+                (Some(a), _) | (_, Some(a)) => rank(a),
+                _ => continue,
+            };
+            if best.0 <= difference(pixels[k], palette[current as usize]) + delta {
+                indices[k] = best.1;
+            }
         }
     }
 }

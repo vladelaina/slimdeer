@@ -9,6 +9,14 @@ use std::ffi::{c_int, c_void};
 use slimdeer_clib as _;
 use std::fmt;
 
+// Queried once per filter search. Rust's cached feature check also checks
+// that the OS saves the YMM registers. Other targets build scalar C only.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+extern "C" fn slimdeer_webp_has_avx2() -> c_int {
+    is_x86_feature_detected!("avx2").into()
+}
+
 /// Lossy (VP8) settings; see libwebp's WebPConfig.
 #[derive(Clone, Copy, Debug)]
 pub struct Lossy {

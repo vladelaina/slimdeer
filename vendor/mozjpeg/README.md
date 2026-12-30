@@ -11,11 +11,15 @@ the browser build can't make.
 ## What is here
 
 - `mozjpeg/`: from mozjpeg 4.1.5 (github.com/mozilla/mozjpeg, tag v4.1.5; the tag's archive's
-  SHA-256 is 9fcbb7171f6ac383f5b391175d6fb3acde5e64c4c4727274eade84ed0998fcc1), unmodified: the
+  SHA-256 is 9fcbb7171f6ac383f5b391175d6fb3acde5e64c4c4727274eade84ed0998fcc1), with the
   encoder's sources and headers (`jc*.c`, `jfdct*.c`, `jdatadst.c`, the shared `jcomapi.c`,
   `jerror.c`, `jmemmgr.c`, `jmemnobs.c`, `jutils.c`, `jsimd_none.c`, `jstdhuff.c`), and LICENSE.md
   and README.ijg. Left out: the decoder, the SIMD code, arithmetic coding, the TurboJPEG API, the
   tools (cjpeg and the rest) and the build files.
+- In `mozjpeg/jcdctmgr.c`, the Huffman trellis computes invariant powers once
+  per call, looks up DC difference lengths in the existing bit-count table,
+  and visits only the start and nonzero AC predecessors. It retains scan
+  order on ties and rounds the block multiplier to float at the same point.
 - `config/`: `jconfig.h`, `jconfigint.h` and `jversion.h` as mozjpeg's CMake build generates them,
   fixed for every target: 8-bit samples, the in-memory destination, no arithmetic coding, no SIMD.
 - `glue/slimdeer_jpeg.c`: one entry point with plain arguments (pixels, quality, base table, 4:2:0

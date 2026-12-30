@@ -67,3 +67,9 @@ bit-identical scores:
    directly into its destination. A standalone, non-cancellable comparison
    can score each scale while the subsequent scales are being prepared.
    Inside a Rayon job the indexed parallel iterator still schedules scales.
+
+10. Small non-cancellable reference pyramids also process scales in parallel,
+    retaining scale order and the original scale count. Downsampling walks
+    pixel pairs in groups of rows and repeats the last tap at odd edges.
+    Indexed RGBX8 comparisons validate the original palette size before
+    filling a 256-entry linear lookup table for each channel.

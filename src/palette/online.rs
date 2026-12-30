@@ -62,6 +62,10 @@ fn scalar(centers: &mut [Color], samples: impl Iterator<Item = Color>) {
 #[target_feature(enable = "avx2")]
 unsafe fn avx2(centers: &mut [Color], samples: impl Iterator<Item = Color>) {
     use std::arch::x86_64::*;
+    // Counts start at one. Use the same f32 operation on both sides of
+    // the cutoff, including the long tail of a dominant color.
+    static RATES: std::sync::OnceLock<[f32; 1023]> = std::sync::OnceLock::new();
+    let rates = RATES.get_or_init(|| std::array::from_fn(|i| 1.0 / ((i + 1) as f32).sqrt()));
     let mut channels = [[f32::INFINITY; 256]; 3];
     let mut counts = [0u32; 256];
     for (i, c) in centers.iter().enumerate() {
@@ -99,7 +103,8 @@ unsafe fn avx2(centers: &mut [Color], samples: impl Iterator<Item = Color>) {
         let pairs = _mm_min_epi32(halves, _mm_srli_si128::<8>(halves));
         let best = _mm_cvtsi128_si32(_mm_min_epi32(pairs, _mm_srli_si128::<4>(pairs))) as usize;
         counts[best] += 1;
-        let rate = 1.0 / (counts[best] as f32).sqrt();
+        let count = counts[best] as usize;
+        let rate = rates.get(count - 1).copied().unwrap_or_else(|| 1.0 / (count as f32).sqrt());
         for k in 0..3 {
             let v = &mut channels[k][best];
             *v += rate * (c[k] - *v);
@@ -123,7 +128,8 @@ mod tests {
         for n in [8, 9, 15, 16, 23, 127, 255, 256] {
             let mut centers: Vec<_> = (0..n).map(|i| pixel(i % 7)).collect();
             let mut expected = centers.clone();
-            let samples = (0..1000).map(pixel);
+            // Cross the rate table boundary even with 256 centers.
+            let samples = (0..1000).map(pixel).chain(std::iter::repeat_n(pixel(0), 1100));
             scalar(&mut expected, samples.clone());
             update(&mut centers, samples);
             assert_eq!(centers, expected);

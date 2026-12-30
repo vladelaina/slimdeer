@@ -138,7 +138,7 @@ pub fn compress(input: &[u8], settings: &Settings) -> Result<Compressed, Error> 
         let animation = apng::decode(input)?;
         let (w, h, timing) = (animation.width, animation.height, &animation.timing);
         let (searched, report) = search::run_animation(&animation.pixels, w, h, animation.frames, timing, settings)?;
-        return finish(input, searched, report, &animation.pixels, settings, |palette, indices| apng::encode(palette, indices, w, h, timing));
+        return finish(input, &searched, report, &animation.pixels, settings, |palette, indices| apng::encode(palette, indices, w, h, timing));
     }
     compress_decoded(input, &codec::decode(input)?, settings)
 }
@@ -147,10 +147,10 @@ pub fn compress(input: &[u8], settings: &Settings) -> Result<Compressed, Error> 
 fn compress_decoded(input: &[u8], bitmap: &codec::Bitmap, settings: &Settings) -> Result<Compressed, Error> {
     let (w, h) = (bitmap.width, bitmap.height);
     let (searched, report) = search::run(&bitmap.pixels, w, h, settings)?;
-    finish_still(input, bitmap, searched, report, settings)
+    finish_still(input, bitmap, &searched, report, settings)
 }
 
-fn finish_still(input: &[u8], bitmap: &codec::Bitmap, searched: Vec<u8>, report: Report, settings: &Settings) -> Result<Compressed, Error> {
+fn finish_still(input: &[u8], bitmap: &codec::Bitmap, searched: &[u8], report: Report, settings: &Settings) -> Result<Compressed, Error> {
     finish(input, searched, report, &bitmap.pixels, settings, |palette, indices| codec::encode_palette(palette, indices, bitmap.width, bitmap.height))
 }
 
@@ -158,7 +158,7 @@ fn finish_still(input: &[u8], bitmap: &codec::Bitmap, searched: Vec<u8>, report:
 /// animation's frames) on a palette, for the lossless one.
 fn finish(
     input: &[u8],
-    searched: Vec<u8>,
+    searched: &[u8],
     mut report: Report,
     pixels: &[RGBA],
     settings: &Settings,
@@ -169,7 +169,7 @@ fn finish(
     // every output gets the input's color chunks (the search scored the pixel values as they are, so
     // the same color space applies), before any size comparison
     let color = codec::color_chunks(input);
-    let mut png = codec::with_chunks(&codec::optimize(&searched)?, &color);
+    let mut png = codec::with_chunks(&codec::optimize(searched)?, &color);
     let mut outcome = if report.miss { "miss" } else { "hit" };
     if png.len() > input.len() {
         // smooth gradients: the palette costs more than the source itself

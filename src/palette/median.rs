@@ -1,6 +1,9 @@
 //! Weighted median cut and bounded parallel preparation of disjoint boxes.
 use super::{cuts::Cuts, par, Color, Entry, DIM, MAX_ENTRIES};
 
+const PREPARE_DEPTH: u32 = 7;
+const PARALLEL_STATS: usize = 8_000;
+
 /// Weighted mean and squared error of a set of entries.
 fn stats(entries: &[(Color, f32)]) -> (Color, f64) {
     let (mut sum, mut sq, mut total) = ([0f64; DIM], 0f64, 0f64);
@@ -39,8 +42,9 @@ pub(super) fn median_cut(entries: &mut [Entry], k: usize, mut history: Option<&m
     let (mean, sse) = stats(entries);
     // Build a bounded number of independent branches. The serial priority
     // queue still chooses exactly which box to commit next, including ties.
-    let parallel = cfg!(feature = "parallel") && history.is_none() && k >= 16 && (7_000..=MAX_ENTRIES).contains(&entries.len());
-    let depth = if entries.len() >= 45_000 { 5 } else { 4 };
+    // Record history only when committing a split, so speculative sorts
+    // cannot change the checkpoint or evict a range from the undo cache.
+    let parallel = cfg!(feature = "parallel") && k >= 16 && (7_000..=MAX_ENTRIES).contains(&entries.len());
     let mut pending = if parallel { vec![None] } else { Vec::new() };
     boxes.push((0, entries.len(), mean, sse));
     while boxes.len() < k {
@@ -50,7 +54,7 @@ pub(super) fn median_cut(entries: &mut [Entry], k: usize, mut history: Option<&m
         let (start, end, mean, _) = boxes[b];
         let part = &mut entries[start..end];
         let original = history.as_deref_mut().and_then(|h| h.before_sort(part));
-        let node = if parallel { pending[b].take().or_else(|| Node::prepare(part, mean, first, depth)) } else { None };
+        let node = if parallel { pending[b].take().or_else(|| Node::prepare(part, mean, first, PREPARE_DEPTH)) } else { None };
         let (choice, children) = match node {
             Some(node) => {
                 part.copy_from_slice(&node.sorted);
@@ -114,7 +118,14 @@ impl Node {
 
 fn split_box(part: &mut [Entry], mean: &Color, first: usize) -> Option<Split> {
     let ch = if first == 3 { widest::<3>(part, mean) } else { widest::<0>(part, mean) };
-    part.sort_unstable_by(|a, b| a.0[ch].total_cmp(&b.0[ch]));
+    // Keep the sort and its handling of ties identical. The opaque cases
+    // use a constant offset for the selected Oklab component.
+    match ch {
+        3 => part.sort_unstable_by(|a, b| a.0[3].total_cmp(&b.0[3])),
+        4 => part.sort_unstable_by(|a, b| a.0[4].total_cmp(&b.0[4])),
+        5 => part.sort_unstable_by(|a, b| a.0[5].total_cmp(&b.0[5])),
+        _ => part.sort_unstable_by(|a, b| a.0[ch].total_cmp(&b.0[ch])),
+    }
     // prefix sums along the channel: the split minimizing the halves' summed squared error
     let (mut w_all, mut x_all, mut xx_all) = (0f64, 0f64, 0f64);
     for (c, w) in part.iter() {
@@ -143,5 +154,7 @@ fn split_box(part: &mut [Entry], mean: &Color, first: usize) -> Option<Split> {
     if best == f64::MAX {
         return None;
     }
-    Some(Split { at: split, left: stats(&part[..split]), right: stats(&part[split..]) })
+    let (a, b) = part.split_at(split);
+    let (left, right) = if part.len() > PARALLEL_STATS { par::join(|| stats(a), || stats(b)) } else { (stats(a), stats(b)) };
+    Some(Split { at: split, left, right })
 }

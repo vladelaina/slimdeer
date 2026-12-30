@@ -959,6 +959,8 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
   int mode = 1;
   float lambda_table[DCTSIZE2];
   const int dc_trellis_candidates = get_num_dc_trellis_candidates(qtbl->quantval[0]);
+  const int scaled = cinfo->master->lambda_log_scale2 > 0.0;
+  double lambda_scale, norm_offset;
   
   Ss = cinfo->Ss;
   Se = cinfo->Se;
@@ -1010,19 +1012,21 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
   } else
     lambda_base = 1.0 / norm;
   
+  /* The powers are constant across blocks. Keep the original double
+   * intermediates and the single rounding to float at lambda. */
+  lambda_scale = pow(2.0, scaled ? cinfo->master->lambda_log_scale1 :
+                                cinfo->master->lambda_log_scale1 - 12.0) * lambda_base;
+  norm_offset = scaled ? pow(2.0, cinfo->master->lambda_log_scale2) : 0.0;
   for (bi = 0; bi < num_blocks; bi++) {
-    
+    int active[DCTSIZE2], num_active = 1, pred;
+
     norm = 0.0;
     for (i = 1; i < DCTSIZE2; i++) {
       norm += src[bi][i] * src[bi][i];
     }
     norm /= 63.0;
     
-    if (cinfo->master->lambda_log_scale2 > 0.0)
-      lambda = pow(2.0, cinfo->master->lambda_log_scale1) * lambda_base /
-                   (pow(2.0, cinfo->master->lambda_log_scale2) + norm);
-    else
-      lambda = pow(2.0, cinfo->master->lambda_log_scale1 - 12.0) * lambda_base;
+    lambda = scaled ? lambda_scale / (norm_offset + norm) : lambda_scale;
     
     lambda_dc = lambda * lambda_tbl[0];
     
@@ -1075,12 +1079,7 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
           dc_delta = dc_candidate[k][bi] - *last_dc_val;
 
           /* Derive number of suffix bits */
-          bits = 0;
-          dc_delta = abs(dc_delta);
-          while (dc_delta) {
-            dc_delta >>= 1;
-            bits++;
-          }
+          bits = jpeg_nbits_table[abs(dc_delta)];
           cost = bits + dctbl->ehufsi[bits] + dc_candidate_dist;
           accumulated_dc_cost[k][0] = cost;
           dc_cost_backtrack[k][0] = -1;
@@ -1089,12 +1088,7 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
             dc_delta = dc_candidate[k][bi] - dc_candidate[l][bi-1];
 
             /* Derive number of suffix bits */
-            bits = 0;
-            dc_delta = abs(dc_delta);
-            while (dc_delta) {
-              dc_delta >>= 1;
-              bits++;
-            }
+            bits = jpeg_nbits_table[abs(dc_delta)];
             cost = bits + dctbl->ehufsi[bits] + dc_candidate_dist + accumulated_dc_cost[l][bi-1];
             if (l == 0 || cost < accumulated_dc_cost[k][bi]) {
               accumulated_dc_cost[k][bi] = cost;
@@ -1105,7 +1099,9 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
       }
     }
 
-    /* Do AC coefficients */
+    /* The start and nonzero AC positions, in scan order for identical ties.
+     * Ss >= 1 leaves room for the start even in a full block. */
+    active[0] = Ss - 1;
     for (i = Ss; i <= Se; i++) {
       int z = jpeg_natural_order[i];
 
@@ -1142,10 +1138,8 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
       
       accumulated_cost[i] = 1e38;
       
-      for (j = Ss-1; j < i; j++) {
-        int zz = jpeg_natural_order[j];
-        if (j != Ss-1 && coef_blocks[bi][zz] == 0)
-          continue;
+      for (pred = 0; pred < num_active; ++pred) {
+        j = active[pred];
         
         zero_run = i - 1 - j;
         if ((zero_run >> 4) && actbl->ehufsi[0xf0] == 0)
@@ -1170,6 +1164,8 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
           }
         }
       }
+      if (coef_blocks[bi][z] != 0)
+        active[num_active++] = i;
     }
     
     last_coeff_idx = Ss-1;

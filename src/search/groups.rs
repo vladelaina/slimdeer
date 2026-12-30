@@ -1,6 +1,6 @@
 //! Independent still-image jobs share an immutable source and scorer. Keep
 //! each palette's variants together so smoothing can reuse undithered indices.
-use super::{palette, par, BoxError, Search, Variant, DEFAULT_VARIANTS, HIGH, REFERENCE};
+use super::{palette, par, BoxError, Scorer, Search, Variant, DEFAULT_VARIANTS, HIGH, REFERENCE};
 use crate::codec::palette_size_hint;
 use std::sync::Arc;
 
@@ -16,12 +16,52 @@ impl Search<'_> {
         self.profile.quantize += self.tick() - start;
     }
 
-    /// A preview does not always need its plain palette. Request only the
-    /// mandatory scores so the search and reported evaluation count stay intact.
-    pub(super) fn initial_candidates(&mut self, variants: &[Variant], include_reference: bool) -> Result<(), BoxError> {
-        self.ensure_reference()?;
-        let keys: Vec<_> = include_reference.then_some(REFERENCE).into_iter().chain(variants.iter().copied()).map(|v| (HIGH, v)).collect();
+    /// The scorer only reads the source. The other job owns the mutable
+    /// search until both finish, so nested Rayon jobs never wait on a lock.
+    pub(super) fn prepare_with_reference(&mut self, prepare: impl FnOnce(&mut Self) -> Result<(), BoxError> + Send) -> Result<(), BoxError> {
+        let (pixels, w, h, clock) = (self.pixels, self.w, self.h, self.clock);
+        let tick = || clock.map_or(0., |f| f());
+        let ((reference, elapsed), prepared) = par::join(
+            || {
+                let start = tick();
+                let reference = Scorer::new(pixels, w, h).map_err(|e| e.to_string());
+                (reference, tick() - start)
+            },
+            || prepare(self).map_err(|e| e.to_string()),
+        );
+        prepared?;
+        self.reference = Some(reference?);
+        self.profile.reference += elapsed;
+        Ok(())
+    }
+
+    pub(super) fn initial_candidates(&mut self, variants: &[Variant]) -> Result<(), BoxError> {
+        if self.reference.is_none() {
+            self.prepare_with_reference(|s| {
+                s.ensure_prepared();
+                Ok(())
+            })?;
+        }
+        let keys: Vec<_> = std::iter::once(REFERENCE).chain(variants.iter().copied()).map(|v| (HIGH, v)).collect();
         self.grouped(&keys, true)
+    }
+
+    /// Remap in variant order for smoothing, then compare independent images.
+    fn score_group(&mut self, group: &[Key]) -> Result<(), BoxError> {
+        for &key in group {
+            self.candidate(key)?;
+        }
+        let reference = self.reference.as_ref().expect("initial reference");
+        let start = self.tick();
+        let scores = par::map(group, |key| {
+            let e = &self.evaluations[key];
+            reference.compare_palette(&e.palette, &e.indices).map_err(|e| e.to_string())
+        });
+        self.profile.score += self.tick() - start;
+        for (key, score) in group.iter().zip(scores) {
+            self.evaluations.get_mut(key).unwrap().score = Some(score?);
+        }
+        Ok(())
     }
 
     fn grouped(&mut self, keys: &[Key], score: bool) -> Result<(), BoxError> {
@@ -60,11 +100,11 @@ impl Search<'_> {
             if let Some(palette) = self.palettes.get(&palette_key) {
                 part.palettes.insert(palette_key, palette.clone());
             }
-            for &(count, variant) in group {
-                if score {
-                    part.evaluate(count, variant).map_err(|e| e.to_string())?;
-                } else {
-                    part.candidate((count, variant)).map_err(|e| e.to_string())?;
+            if score {
+                part.score_group(group).map_err(|e| e.to_string())?;
+            } else {
+                for &key in group {
+                    part.candidate(key).map_err(|e| e.to_string())?;
                 }
             }
             Ok(part)

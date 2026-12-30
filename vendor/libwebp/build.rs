@@ -1,5 +1,5 @@
 //! Builds the vendored libwebp (its decoder, encoder and sharpyuv) the same way on every target:
-//! plain C, no threads, no fused multiply-add, and the inexact math functions and qsort routed to
+//! scalar codec, no threads, no fused multiply-add, and the inexact math functions and qsort routed to
 //! one implementation in Rust (vendor/clib: slimdeer_clib.h, included ahead of every file). The
 //! command line and the browser build then write the same bytes. For wasm32 vendor/clib's headers
 //! stand in for a C library, and vendor/clib provides its functions.
@@ -29,6 +29,11 @@ fn main() {
     }
     if wasm {
         build.include(env::var("DEP_SLIMDEER_CLIB_LIBC").unwrap()).flag("-ffreestanding");
+    }
+    // Only the integer moments of the filter search have a SIMD path.
+    // Keep the baseline ISA for this crate, including its runtime dispatch.
+    if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64" {
+        build.define("SLIMDEER_FILTER_AVX2", None);
     }
     build.file(root.join("glue/slimdeer_webp.c"));
     for dir in ["src/dec", "src/dsp", "src/enc", "src/utils", "sharpyuv"] {

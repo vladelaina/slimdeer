@@ -92,116 +92,134 @@ fn ref_scales(
     stop: &dyn enough::Stop,
 ) -> Result<Vec<RefScale>, Ssimulacra2Error> {
     let rg = create_recursive_gaussian(1.5);
-    let mut out = Vec::with_capacity(NUM_SCALES);
-    let (mut gw, mut gh) = (w, h);
-    for _scale in 0..NUM_SCALES {
+    let n = scale_count(w, h);
+    let mut out = Vec::with_capacity(n);
+    // As in dist_scales, stream large or cancellable images. Parallel jobs
+    // own their planes and collect in scale order, including the small tail.
+    #[cfg(feature = "rayon")]
+    let parallel = w * h <= 1_000_000 && !stop.may_stop();
+    #[cfg(feature = "rayon")]
+    let mut work = Vec::new();
+    for i in 0..n {
         stop.check().map_err(Ssimulacra2Error::Cancelled)?;
-        if gw < 8 || gh < 8 {
-            break;
-        }
-        let (lin1_next, nw, nh) = downsample_planes(&lin1, w, h);
-        let npix = w * h;
-        let mut xyb1 = lin1;
-        super::xyb_convert(
-            &mut xyb1,
-            npix,
-            super::Opts {
-                kernel,
-                flavor: super::XybFlavor::CubeRoot,
-            },
-        );
-
-        // mu1 = blur(xyb1); sigma1 = blur(xyb1·xyb1) — the product fuses
-        // into the blur input read (identical f32 product).
-        let (mu1, sigma1_sq);
+        let next = (i + 1 < n).then(|| downsample_planes(&lin1, w, h));
         #[cfg(feature = "rayon")]
-        {
-            use rayon::prelude::*;
-            // mu: blur(xyb1); sigma1: blur(xyb1·xyb1) — 6 independent
-            // channel-jobs total, no product planes materialized.
-            let jobs: Vec<(usize, bool)> = (0..3).flat_map(|c| [(c, false), (c, true)]).collect();
-            let flat: Vec<Vec<f32>> = jobs
-                .into_par_iter()
-                .map(|(c, is_prod)| {
-                    let mut o = vec![0f32; npix];
-                    let mut t = vec![0f32; npix];
-                    let b = if is_prod { Some(&xyb1[c]) } else { None };
-                    blur_channel(
-                        kernel,
-                        &rg,
-                        &xyb1[c],
-                        b.map(|v| v.as_slice()),
-                        w,
-                        h,
-                        &mut o,
-                        &mut t,
-                    );
-                    o
-                })
-                .collect();
-            // slimdeer patch: moved out rather than cloned, which held a second copy of all six
-            // planes at the peak.
-            let [m0, s0, m1, s1, m2, s2]: [Vec<f32>; 6] = flat.try_into().unwrap();
-            mu1 = [m0, m1, m2];
-            sigma1_sq = [s0, s1, s2];
+        if parallel {
+            work.push((lin1, w, h));
+        } else {
+            out.push(ref_scale(&rg, lin1, w, h, kernel));
         }
         #[cfg(not(feature = "rayon"))]
-        {
-            let mut tmp = vec![0f32; npix];
-            let (mut mu1_a, mut s1_a) = (vec![0f32; npix], vec![0f32; npix]);
-            let (mut mu1_b, mut s1_b) = (vec![0f32; npix], vec![0f32; npix]);
-            let (mut mu1_c, mut s1_c) = (vec![0f32; npix], vec![0f32; npix]);
-            blur_channel(kernel, &rg, &xyb1[0], None, w, h, &mut mu1_a, &mut tmp);
-            blur_channel(
-                kernel,
-                &rg,
-                &xyb1[0],
-                Some(&xyb1[0]),
-                w,
-                h,
-                &mut s1_a,
-                &mut tmp,
-            );
-            blur_channel(kernel, &rg, &xyb1[1], None, w, h, &mut mu1_b, &mut tmp);
-            blur_channel(
-                kernel,
-                &rg,
-                &xyb1[1],
-                Some(&xyb1[1]),
-                w,
-                h,
-                &mut s1_b,
-                &mut tmp,
-            );
-            blur_channel(kernel, &rg, &xyb1[2], None, w, h, &mut mu1_c, &mut tmp);
-            blur_channel(
-                kernel,
-                &rg,
-                &xyb1[2],
-                Some(&xyb1[2]),
-                w,
-                h,
-                &mut s1_c,
-                &mut tmp,
-            );
-            mu1 = [mu1_a, mu1_b, mu1_c];
-            sigma1_sq = [s1_a, s1_b, s1_c];
-        }
-
-        out.push(RefScale {
-            xyb1,
-            mu1,
-            sigma1_sq,
-            width: w,
-            height: h,
-        });
-        lin1 = lin1_next;
-        gw = w;
-        gh = h;
-        w = nw;
-        h = nh;
+        out.push(ref_scale(&rg, lin1, w, h, kernel));
+        let Some(next) = next else { break };
+        (lin1, w, h) = next;
+    }
+    #[cfg(feature = "rayon")]
+    if parallel {
+        use rayon::prelude::*;
+        out = work
+            .into_par_iter()
+            .map(|(planes, w, h)| ref_scale(&rg, planes, w, h, kernel))
+            .collect();
     }
     Ok(out)
+}
+
+fn ref_scale(
+    rg: &super::gauss::RecursiveGaussian,
+    lin1: [Vec<f32>; 3],
+    w: usize,
+    h: usize,
+    kernel: Kernel,
+) -> RefScale {
+    let npix = w * h;
+    let mut xyb1 = lin1;
+    super::xyb_convert(
+        &mut xyb1,
+        npix,
+        super::Opts {
+            kernel,
+            flavor: super::XybFlavor::CubeRoot,
+        },
+    );
+
+    // mu1 = blur(xyb1); sigma1 = blur(xyb1·xyb1) — the product fuses
+    // into the blur input read (identical f32 product).
+    let (mu1, sigma1_sq);
+    #[cfg(feature = "rayon")]
+    {
+        use rayon::prelude::*;
+        // mu: blur(xyb1); sigma1: blur(xyb1·xyb1) — 6 independent
+        // channel-jobs total, no product planes materialized.
+        let jobs: Vec<(usize, bool)> = (0..3).flat_map(|c| [(c, false), (c, true)]).collect();
+        let flat: Vec<Vec<f32>> = jobs
+            .into_par_iter()
+            .map(|(c, is_prod)| {
+                let mut o = vec![0f32; npix];
+                let mut t = vec![0f32; npix];
+                let b = if is_prod { Some(&xyb1[c]) } else { None };
+                blur_channel(
+                    kernel,
+                    rg,
+                    &xyb1[c],
+                    b.map(|v| v.as_slice()),
+                    w,
+                    h,
+                    &mut o,
+                    &mut t,
+                );
+                o
+            })
+            .collect();
+        // slimdeer patch: moved out rather than cloned, which held a second copy of all six
+        // planes at the peak.
+        let [m0, s0, m1, s1, m2, s2]: [Vec<f32>; 6] = flat.try_into().unwrap();
+        mu1 = [m0, m1, m2];
+        sigma1_sq = [s0, s1, s2];
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut tmp = vec![0f32; npix];
+        let (mut mu1_a, mut s1_a) = (vec![0f32; npix], vec![0f32; npix]);
+        let (mut mu1_b, mut s1_b) = (vec![0f32; npix], vec![0f32; npix]);
+        let (mut mu1_c, mut s1_c) = (vec![0f32; npix], vec![0f32; npix]);
+        blur_channel(kernel, rg, &xyb1[0], None, w, h, &mut mu1_a, &mut tmp);
+        blur_channel(
+            kernel,
+            rg,
+            &xyb1[0],
+            Some(&xyb1[0]),
+            w,
+            h,
+            &mut s1_a,
+            &mut tmp,
+        );
+        blur_channel(kernel, rg, &xyb1[1], None, w, h, &mut mu1_b, &mut tmp);
+        blur_channel(
+            kernel,
+            rg,
+            &xyb1[1],
+            Some(&xyb1[1]),
+            w,
+            h,
+            &mut s1_b,
+            &mut tmp,
+        );
+        blur_channel(kernel, rg, &xyb1[2], None, w, h, &mut mu1_c, &mut tmp);
+        blur_channel(
+            kernel,
+            rg,
+            &xyb1[2],
+            Some(&xyb1[2]),
+            w,
+            h,
+            &mut s1_c,
+            &mut tmp,
+        );
+        mu1 = [mu1_a, mu1_b, mu1_c];
+        sigma1_sq = [s1_a, s1_b, s1_c];
+    }
+    RefScale { xyb1, mu1, sigma1_sq, width: w, height: h }
 }
 
 impl ReferenceCache {

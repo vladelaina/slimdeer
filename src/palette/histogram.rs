@@ -92,6 +92,51 @@ pub(super) fn sort_counts(counts: &mut Vec<(RGBA, f32)>) {
     radix_sort(counts, &[0, 8, 16, 24]);
 }
 
+/// Map opaque pixels to their sorted histogram positions. At most half the
+/// slots are occupied. Bound linear probing even for a collision-heavy image:
+/// any key that didn't fit is still in the sorted histogram.
+pub(super) fn pixel_ids(pixels: &[RGBA], counts: &[(RGBA, f32)]) -> Vec<u32> {
+    const PROBES: usize = 64;
+    let size = (counts.len() * 2).next_power_of_two();
+    let mask = size - 1;
+    let start = |k: u32| {
+        let k = (k ^ (k >> 16)).wrapping_mul(0x7feb_352d);
+        ((k ^ (k >> 15)).wrapping_mul(0x846c_a68b) as usize) & mask
+    };
+    // Zero is never an opaque RGBA key.
+    let key = |p: &RGBA| u32::from_le_bytes([p.r, p.g, p.b, p.a]);
+    let mut slots = vec![(0, 0); size];
+    for (id, (pixel, _)) in counts.iter().enumerate() {
+        let k = key(pixel);
+        let i = start(k);
+        for step in 0..PROBES {
+            let slot = &mut slots[(i + step) & mask];
+            if slot.0 == 0 {
+                *slot = (k, id as u32);
+                break;
+            }
+        }
+    }
+    let lookup = |pixel: &RGBA| {
+        let k = key(pixel);
+        let i = start(k);
+        for step in 0..PROBES {
+            let (found, id) = slots[(i + step) & mask];
+            if found == k {
+                return id;
+            }
+        }
+        counts.binary_search_by_key(&packed(pixel, 0), |(p, _)| packed(p, 0)).expect("pixel in source histogram") as u32
+    };
+    let mut ids = vec![0; pixels.len()];
+    par::fill(&mut ids, 8192, |start, part| {
+        for (dst, pixel) in part.iter_mut().zip(&pixels[start..]) {
+            *dst = lookup(pixel);
+        }
+    });
+    ids
+}
+
 fn radix_sort(counts: &mut Vec<(RGBA, f32)>, shifts: &[u8]) {
     let mut scratch = counts.clone();
     for &shift in shifts {

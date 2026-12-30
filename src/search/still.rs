@@ -38,7 +38,29 @@ impl<'a> WebpSearch<'a> {
         }
         let variants = super::searched_variants(search.pixels, options);
         let (searched, report) = search.full(&variants, options)?;
-        crate::finish_still(self.input, self.bitmap, searched, report, options)
+        crate::finish_still(self.input, self.bitmap, &searched, report, options)
+    }
+
+    /// On a bounded preview search the first palette PNG can be read while
+    /// oxipng optimizes it. The caller must validate it against the final PNG.
+    pub fn compress_ahead<T: Send>(
+        &mut self,
+        options: &Settings,
+        ahead: impl FnOnce(&[u8]) -> Option<T> + Send,
+    ) -> Result<(crate::Compressed, Option<T>), BoxError> {
+        let (w, h) = (self.bitmap.width, self.bitmap.height);
+        if !cfg!(feature = "parallel")
+            || self.full.is_some()
+            || w * h <= crate::PREVIEW_PIXELS
+            || w * h > par::WORKING_PIXELS
+            || options.preview_pixels != crate::PREVIEW_PIXELS
+        {
+            return Ok((self.compress(options)?, None));
+        }
+        let (searched, report) = super::run(&self.bitmap.pixels, w, h, options)?;
+        let (png, candidate) =
+            par::join(|| crate::finish_still(self.input, self.bitmap, &searched, report, options).map_err(|e| e.to_string()), || ahead(&searched));
+        Ok((png?, candidate))
     }
 }
 
@@ -62,7 +84,7 @@ impl Search<'_> {
                     && self.pixels.len() <= crate::PREVIEW_PIXELS
                     && variants == DEFAULT_VARIANTS
                 {
-                    self.initial_candidates(variants, true)?;
+                    self.initial_candidates(variants)?;
                 }
                 full_auto_target(self, variants)?
             }
@@ -131,6 +153,8 @@ mod tests {
         let source = pixels(w, h);
         let scorer = Scorer::new(&source, w, h).unwrap();
         let config = super::super::ssim_config();
+        let invalid = vec![7u8; w * h];
+        assert!(scorer.reference.compare_rgbx8(source[..7].as_bytes(), Some(&invalid), &config).is_err());
         for count in [7, 256] {
             let palette = &source[..count];
             let ids: Vec<_> = (0..w * h).map(|i| (i % count) as u8).collect();
@@ -142,6 +166,17 @@ mod tests {
         }
         assert!(scorer.reference.compare_rgbx8(&[0; 4], Some(&vec![1; w * h]), &config).is_err());
         assert!(scorer.reference.compare_rgbx8(&[0; 4], None, &config).is_err());
+    }
+
+    #[test]
+    fn exact_source_does_not_count_an_unused_preview_reference() {
+        let settings = Settings::default();
+        let original = vec![RGBA::new(54, 73, 218, 255); 80 * 80];
+        let mut full = Search::new(&original, 80, 80, None, &settings);
+        let mut preview = Search::new(&original[..40 * 40], 40, 40, None, &settings);
+        super::super::previewed_auto_target(&mut full, &mut preview, &DEFAULT_VARIANTS).unwrap();
+        assert!(!preview.is_scored((super::super::HIGH, super::super::REFERENCE)));
+        assert_eq!(preview.scored().count(), DEFAULT_VARIANTS.len());
     }
 
     #[test]

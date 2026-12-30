@@ -167,19 +167,8 @@ impl Nearest {
         for (p, &i) in order.iter().enumerate() {
             position[i as usize] = p;
         }
-        // squared gaps in f64, from the f32 coordinates exactly
-        let gap = |p: &Color, q: &Color| (0..DIM).map(|k| (p[k] as f64 - q[k] as f64).powi(2)).sum::<f64>();
-        let mut gaps = vec![f64::MAX; colors.len()];
-        // Each unordered pair contributes to both nearest-neighbour radii.
-        for p in 0..colors.len() {
-            for q in p + 1..colors.len() {
-                let d = gap(&colors[p], &colors[q]);
-                gaps[p] = gaps[p].min(d);
-                gaps[q] = gaps[q].min(d);
-            }
-        }
-        // Half the gap, squared in distance's units, with a margin for rounding.
-        let alone = gaps.into_iter().map(|g| if g == f64::MAX { 0.0 } else { (g / 8.0 * (1.0 - 1e-3)) as f32 }).collect();
+        let opaque = colors.iter().all(|c| c[..3] == c[3..]);
+        let alone = if opaque { Self::radii::<true>(&colors) } else { Self::radii::<false>(&colors) };
         let keys: Vec<_> = colors.iter().map(key).collect();
         let mut pos = 0;
         let buckets = (Self::LOW..=Self::HIGH)
@@ -190,8 +179,30 @@ impl Nearest {
                 pos as u16
             })
             .collect();
-        let opaque = colors.iter().all(|c| c[..3] == c[3..]);
         Nearest { keys, colors, order, position, alone, buckets, opaque }
+    }
+
+    fn radii<const OPAQUE: bool>(colors: &[Color]) -> Vec<f32> {
+        let mut gaps = vec![f64::MAX; colors.len()];
+        // Each unordered pair contributes to both nearest-neighbour radii.
+        // Opaque colors repeat three squares. Keep all six additions in order.
+        for p in 0..colors.len() {
+            let mut nearest = gaps[p];
+            for q in p + 1..colors.len() {
+                let square = |k: usize| (colors[p][k] as f64 - colors[q][k] as f64).powi(2);
+                let d = if OPAQUE {
+                    let [x, y, z] = [0, 1, 2].map(square);
+                    x + y + z + x + y + z
+                } else {
+                    (0..DIM).map(square).sum()
+                };
+                nearest = nearest.min(d);
+                gaps[q] = gaps[q].min(d);
+            }
+            gaps[p] = nearest;
+        }
+        // Half the gap, squared in distance's units, with a margin for rounding.
+        gaps.into_iter().map(|g| if g == f64::MAX { 0.0 } else { (g / 8.0 * (1.0 - 1e-3)) as f32 }).collect()
     }
 
     const LOW: i32 = -128;
@@ -213,6 +224,14 @@ impl Nearest {
     /// Palette index and distance; `hint` (a likely answer, e.g. the neighbour's) only speeds it up.
     /// On a tie the hint wins, then the entry the outward search reaches first.
     pub fn find(&self, c: &Color, hint: Option<u8>) -> (u8, f32) {
+        if self.opaque && c[..3] == c[3..] {
+            self.search::<true>(c, hint)
+        } else {
+            self.search::<false>(c, hint)
+        }
+    }
+
+    fn search<const OPAQUE: bool>(&self, c: &Color, hint: Option<u8>) -> (u8, f32) {
         let (mut best, mut dist) = match hint {
             Some(i) => {
                 let p = self.position[i as usize];
@@ -226,10 +245,9 @@ impl Nearest {
         };
         let k = key(c);
         let start = self.start(k);
-        let opaque = self.opaque && c[..3] == c[3..];
         let consider = |p: usize, best: &mut usize, dist: &mut f32| {
             let q = &self.colors[p];
-            if opaque {
+            if OPAQUE {
                 // Both backgrounds have the same three squares. Keep the six
                 // original additions and the hint's priority on exact ties.
                 let [x, y, z] = [0, 1, 2].map(|i| (c[i] - q[i]) * (c[i] - q[i]));
@@ -244,21 +262,26 @@ impl Nearest {
         let (mut lo, mut hi) = (start, start);
         // Bounds only shrink. Once a side is out of reach it stays out.
         // Use the same bound on both sides of a pair to preserve visit order.
-        let (mut left, mut right) = (true, true);
-        while left || right {
+        loop {
             let bound = 3.0 * dist;
-            if left && lo > 0 && (k - self.keys[lo - 1]).powi(2) < bound {
-                lo -= 1;
-                consider(lo, &mut best, &mut dist);
-            } else {
-                left = false;
+            if lo == 0 || (k - self.keys[lo - 1]).powi(2) >= bound {
+                while hi < self.keys.len() && (self.keys[hi] - k).powi(2) < 3.0 * dist {
+                    consider(hi, &mut best, &mut dist);
+                    hi += 1;
+                }
+                break;
             }
-            if right && hi < self.keys.len() && (self.keys[hi] - k).powi(2) < bound {
-                consider(hi, &mut best, &mut dist);
-                hi += 1;
-            } else {
-                right = false;
+            lo -= 1;
+            consider(lo, &mut best, &mut dist);
+            if hi == self.keys.len() || (self.keys[hi] - k).powi(2) >= bound {
+                while lo > 0 && (k - self.keys[lo - 1]).powi(2) < 3.0 * dist {
+                    lo -= 1;
+                    consider(lo, &mut best, &mut dist);
+                }
+                break;
             }
+            consider(hi, &mut best, &mut dist);
+            hi += 1;
         }
         (self.order[best], dist)
     }

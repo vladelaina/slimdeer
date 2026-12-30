@@ -17,6 +17,10 @@ same bytes for the same input, as slimdeer's PNG output does.
   filter selection. It factors the 7×7 integer kernel into two passes and
   reuses identical planes within a macroblock. It keeps the reference SSIM
   calculation and the original order of floating-point additions.
+- On x86-64, Rust checks AVX2 support at runtime. When available,
+  `glue/filter_ssim_avx2.h` computes the same five integer moments for
+  eight windows at once. The chroma windows retain their clipped weights.
+  Other CPUs and WebAssembly use the scalar filter.
 - `glue/slimdeer_webp.c`: entry points with plain arguments (encode, decode, free, and a source
   picture converted to YUV once), so the Rust side declares none of libwebp's structs.
 - `src/lib.rs`: the Rust API (`encode_lossy`, `encode_lossless`, `encode_near_lossless`, `decode`;
@@ -31,9 +35,9 @@ The C library functions libwebp calls (below) are `vendor/clib`'s, which `vendor
 
 The same way on every target, for the same output everywhere:
 
-1. **No SIMD.** `HAVE_CONFIG_H` is defined and `config.h` defines none of `WEBP_HAVE_SSE2`, `_SSE41`,
-   `_AVX2` or `_NEON`, so x86, ARM and WebAssembly all run libwebp's plain C code. (It also leaves out
-   threads, which libwebp needs `WEBP_USE_THREAD` for.)
+1. **Scalar libwebp kernels.** `HAVE_CONFIG_H` is defined and `config.h` leaves upstream SIMD
+   and threading disabled. The local filter optimization is selected separately and requires
+   no change to the minimum CPU features of the binary.
 2. **No fused multiply-add.** `-ffp-contract=off`: clang fuses `a * b + c` on targets with FMA, such
    as arm64, and a fused result can differ in the last bit.
 3. **One libm and one qsort.** `vendor/clib/include/slimdeer_clib.h`, included ahead of every file,

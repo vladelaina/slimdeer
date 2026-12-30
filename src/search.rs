@@ -370,7 +370,7 @@ fn previewed_auto_target(full: &mut Search, preview: &mut Search, variants: &[Va
             && variants == DEFAULT_VARIANTS
             && search.pixels.len() <= crate::PREVIEW_PIXELS
         {
-            search.initial_candidates(variants, false)?;
+            search.initial_candidates(variants)?;
         }
         search.top(variants)
     };
@@ -380,7 +380,16 @@ fn previewed_auto_target(full: &mut Search, preview: &mut Search, variants: &[Va
     } else {
         (full.plain_score()?, preview_scores(preview)?)
     };
-    let top = if plain < EXACT { plain + preview_top - preview.plain_score()? } else { full.evaluate(HIGH, variant)? };
+    let top = if plain < EXACT {
+        plain + preview_top - preview.plain_score()?
+    } else {
+        // The default group prepared this score speculatively. Exact copies
+        // use the full-size score instead, including for evaluation counts.
+        if variants == DEFAULT_VARIANTS {
+            preview.evaluations.remove(&(HIGH, REFERENCE));
+        }
+        full.evaluate(HIGH, variant)?
+    };
     Ok(reference(plain, top).min(AUTO_CAP))
 }
 
@@ -699,6 +708,9 @@ impl<'p> Search<'p> {
     /// Auto mode's reference score: a plain 256-color palette's (REFERENCE), less REFERENCE_OFFSET
     /// unless it copies the image exactly.
     fn plain_score(&mut self) -> Result<f64, BoxError> {
+        if cfg!(feature = "parallel") && self.timing.is_none() && self.reference.is_none() && self.pixels.len() <= par::WORKING_PIXELS {
+            self.prepare_with_reference(|s| s.candidate((HIGH, REFERENCE)))?;
+        }
         let score = self.evaluate(HIGH, REFERENCE)?;
         Ok(if score >= EXACT { score } else { score - REFERENCE_OFFSET })
     }

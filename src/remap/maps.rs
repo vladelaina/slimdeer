@@ -147,8 +147,10 @@ mod tests {
         let palette: Vec<_> = pixels.iter().step_by(701).copied().collect();
         let maps = Prepared::new(&pixels, w, h);
         assert!(maps.smooth.contains(&true));
-        let reference = super::super::remap(&pixels, w, h, &palette, 0., None);
-        assert_eq!(reference, super::super::remap(&pixels, w, h, &palette, 0., Some(&maps)));
+        for dither in [0., 0.5, 1.] {
+            let reference = super::super::remap(&pixels, w, h, &palette, dither, None);
+            assert_eq!(reference, super::super::remap(&pixels, w, h, &palette, dither, Some(&maps)));
+        }
     }
 
     #[test]
