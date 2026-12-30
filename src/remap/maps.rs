@@ -136,6 +136,22 @@ fn smooth_map(contrast: &[f32], w: usize, h: usize) -> Vec<bool> {
 mod tests {
     use super::*;
     #[test]
+    fn three_channel_errors_keep_the_same_gradient_indices() {
+        let (w, h) = (151, 139);
+        let pixels: Vec<_> = (0..w * h)
+            .map(|i| {
+                let value = (30 + (i % w) / 2 + i / w) as u8;
+                RGBA::new(value, value / 2, 255 - value, 255)
+            })
+            .collect();
+        let palette: Vec<_> = pixels.iter().step_by(701).copied().collect();
+        let maps = Prepared::new(&pixels, w, h);
+        assert!(maps.smooth.contains(&true));
+        let reference = super::super::remap(&pixels, w, h, &palette, 0., None);
+        assert_eq!(reference, super::super::remap(&pixels, w, h, &palette, 0., Some(&maps)));
+    }
+
+    #[test]
     fn blocks_match_independent_pixel_neighbourhoods() {
         for (w, h) in [(1, 1), (1, 11), (2, 3), (5, 17), (37, 69)] {
             let pixels: Vec<_> = (0..w * h).map(|i| RGBA::new((i % 7) as u8, (i / w * 2) as u8, (i / 5) as u8, 255)).collect();

@@ -772,7 +772,7 @@ pub(crate) fn fast_gaussian_simd_stop(
     let cols8 = width / 8 * 8;
     // Small planes already run in parallel across channels and scales.
     // Write those columns directly, without allocating and scattering blocks.
-    let direct = !cfg!(feature = "rayon") || width * height <= 350_000;
+    let direct = !cfg!(feature = "rayon") || width * height <= 1_000_000;
     #[cfg(feature = "rayon")]
     if !direct {
         use rayon::prelude::*;

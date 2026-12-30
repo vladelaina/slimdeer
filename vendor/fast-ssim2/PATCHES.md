@@ -62,3 +62,8 @@ bit-identical scores:
    directly from the existing sRGB table. The indexed path linearizes the
    palette once. Independent scales run in parallel up to one million pixels
    when cancellation is disabled. Their reduction order is unchanged.
+
+9. On planes of at most one million pixels the SIMD vertical blur writes
+   directly into its destination. A standalone, non-cancellable comparison
+   can score each scale while the subsequent scales are being prepared.
+   Inside a Rayon job the indexed parallel iterator still schedules scales.

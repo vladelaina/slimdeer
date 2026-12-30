@@ -109,7 +109,7 @@ self.onmessage = async ({ data }) => {
   if (!jobs) return single(data);
   const mod = await ready;
   const format = jobs[0]?.format;
-  if (threaded && mod.compress_batch && (format === "png" || format === "webp")
+  if (threaded && mod.compress_batch && (format === "png" || format === "jpeg" || format === "webp")
       && jobs.every(j => j.format === format && j.target == null && j.preview == null)) {
     let results;
     try {

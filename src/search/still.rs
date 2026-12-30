@@ -1,6 +1,6 @@
 //! Full-resolution search and the per-image state shared by WebP's two targets.
 use super::{full_auto_target, par, BoxError, Report, Scorer, Search, Settings, Variant, DEFAULT_VARIANTS};
-use crate::codec::encode_palette;
+use crate::codec::{encode_candidate, encode_palette};
 
 #[cfg(feature = "webp")]
 pub(crate) struct WebpSearch<'a> {
@@ -68,7 +68,7 @@ impl Search<'_> {
             }
         };
         let ((colors, variant), miss) = self.best(target, variants)?;
-        let png = self.encoded((colors, variant)).to_vec();
+        let png = self.encoded_with((colors, variant), encode_palette).to_vec();
         let score = self.evaluate(colors, variant)?;
         let report = Report {
             target,
@@ -95,7 +95,7 @@ impl Search<'_> {
         let missing: Vec<_> = keys.iter().copied().filter(|k| self.evaluations[k].png.is_none()).collect();
         let files = par::map(&missing, |key| {
             let e = &self.evaluations[key];
-            encode_palette(&e.palette, &e.indices, self.w, self.h)
+            encode_candidate(&e.palette, &e.indices, self.w, self.h)
         });
         for (key, file) in missing.into_iter().zip(files) {
             self.evaluations.get_mut(&key).unwrap().png = Some(file);
@@ -111,6 +111,17 @@ mod tests {
 
     fn pixels(w: usize, h: usize) -> Vec<RGBA> {
         (0..w * h).map(|i| RGBA::new((i * 7) as u8, (i / w * 13) as u8, (i % 179) as u8, 255)).collect()
+    }
+
+    #[test]
+    fn opaque_preview_matches_weighted_average_across_row_blocks() {
+        // A transparent pixel in the dropped odd edge forces the weighted path
+        // without changing any block that contributes to the preview.
+        let (w, h) = (203, 131);
+        let mut source = pixels(w, h);
+        let actual = super::super::downscale(&source, w, h, 2, false);
+        source.last_mut().unwrap().a = 0;
+        assert_eq!(actual, super::super::downscale(&source, w, h, 2, false));
     }
 
     #[test]

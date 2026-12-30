@@ -87,7 +87,7 @@ impl Command {
         if !jpeg && !bytes.starts_with(PNG_SIGNATURE) {
             return Err("not a PNG or a JPEG".into());
         }
-        let own = if jpeg { Format::Jpeg } else { Format::Png };
+        let own = Format::own(jpeg);
         let format = self.format.or(named_by(self.output.as_deref())).unwrap_or(own);
         let destination = destination(input, self.output.as_deref(), self.dir.as_deref(), format, format == own);
         files.check(input, &destination)?;

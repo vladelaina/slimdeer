@@ -2,6 +2,7 @@
 //! Build this before spawning independent searches. No worker waits for another
 //! worker to initialize a cache while running nested Rayon tasks.
 use super::{
+    cuts::Cuts,
     histogram::{convert_counts, entries, histogram, sort_counts},
     kmeans, median_cut, online, Color, Entry, MAX_ENTRIES, PLAIN,
 };
@@ -62,7 +63,7 @@ impl Prepared {
         } else {
             Vec::new()
         };
-        let mut cuts = Cuts::default();
+        let mut cuts = Cuts::new(entries.len());
         let plain = (entries.len() > 256).then(|| {
             let mut entries = entries.clone();
             let mut centers = median_cut(&mut entries, 256, Some(&mut cuts));
@@ -82,77 +83,40 @@ impl Prepared {
                 return centers;
             }
         }
-        let mut entries = self.entries.clone();
-        if let Some(weights) = weights {
-            for e in &mut entries {
-                e.1 = 0.;
-            }
-            // Preserve run boundaries and the summation order of the uncached histogram.
-            // With more than 65536 pixels the weighted totals can exceed 2^24.
-            let mut last = self.ids[0];
-            let mut run = 0f32;
-            for (&id, &weight) in self.ids.iter().zip(weights) {
-                if id != last {
-                    entries[last as usize].1 += run;
-                    last = id;
-                    run = 0.;
-                }
-                run += weight as f32;
-            }
-            entries[last as usize].1 += run;
-            entries.retain(|e| e.1 > 0.);
+        if weights.is_none() && self.cuts.covers(colors) {
+            let plain = self.plain.as_ref().expect("cuts belong to a checkpoint");
+            let (entries, mut centers) = self.cuts.replay(&self.entries, &plain.entries, colors);
+            kmeans(&entries, &mut centers, 0, rounds, None);
+            return centers;
         }
+        let mut entries = match weights {
+            None => self.entries.clone(),
+            Some(weights) => self.weighted_entries(weights),
+        };
         if entries.len() <= colors {
             return entries.into_iter().map(|e| e.0).collect();
         }
-        let mut centers = match weights {
-            None if self.cuts.covers(colors) => self.cuts.replay(&mut entries, colors),
-            _ => median_cut(&mut entries, colors, None),
-        };
+        let mut centers = median_cut(&mut entries, colors, None);
         kmeans(&entries, &mut centers, 0, rounds, None);
         centers
     }
-}
 
-/// Each shorter median cut is a prefix of the same split sequence. Replay the
-/// sorted ranges too, since k-means adds floating-point weights in that order.
-#[derive(Default)]
-pub(super) struct Cuts {
-    splits: Vec<Split>,
-    bytes: usize,
-}
-
-struct Split {
-    index: usize,
-    start: usize,
-    sorted: Box<[Entry]>,
-    left: Color,
-    right: Color,
-}
-
-impl Cuts {
-    pub fn record(&mut self, index: usize, start: usize, part: &[Entry], left: Color, right: Color) -> bool {
-        self.bytes += std::mem::size_of_val(part);
-        if self.bytes > 12 * 1024 * 1024 {
-            return false;
+    // Keep the hot counters contiguous. The uncached histogram sums equal
+    // pixel runs first, which matters when the weighted total exceeds 2^24.
+    fn weighted_entries(&self, weights: &[u8]) -> Vec<Entry> {
+        let mut totals = vec![0f32; self.entries.len()];
+        let mut last = self.ids[0];
+        let mut run = 0f32;
+        for (&id, &weight) in self.ids.iter().zip(weights) {
+            if id != last {
+                totals[last as usize] += run;
+                last = id;
+                run = 0.;
+            }
+            run += weight as f32;
         }
-        self.splits.push(Split { index, start, sorted: part.into(), left, right });
-        true
-    }
-
-    fn covers(&self, colors: usize) -> bool {
-        colors > 1 && colors - 1 <= self.splits.len()
-    }
-
-    fn replay(&self, entries: &mut [Entry], colors: usize) -> Vec<Color> {
-        let mut centers = Vec::with_capacity(colors);
-        centers.push(self.splits[0].left);
-        for split in &self.splits[..colors - 1] {
-            centers[split.index] = split.left;
-            centers.push(split.right);
-            entries[split.start..split.start + split.sorted.len()].copy_from_slice(&split.sorted);
-        }
-        centers
+        totals[last as usize] += run;
+        self.entries.iter().zip(totals).filter_map(|(&(color, _), weight)| (weight > 0.).then_some((color, weight))).collect()
     }
 }
 

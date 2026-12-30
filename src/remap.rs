@@ -50,14 +50,14 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
     let nearest = Nearest::new(&pal);
     let mut out = vec![0u8; pixels.len()];
     let local;
-    let Prepared { src, contrast, smooth, dithered, ids } = match prepared {
+    let maps = match prepared {
         Some(maps) => maps,
         None => {
             local = Prepared::prepare(pixels, w, h, dither > 0.0);
             &local
         }
     };
-    if dither <= 0.0 && !smooth.contains(&true) {
+    if dither <= 0.0 && !maps.smooth.contains(&true) {
         for (k, part) in par::chunked(pixels, |_, chunk| {
             let mut cache: HashMap<RGBA, u8> = HashMap::with_capacity(chunk.len());
             let mut last: Option<(RGBA, u8)> = None;
@@ -80,28 +80,40 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
         }
         return out;
     }
+    // Prepared maps come from opaque stills. With opaque entries too,
+    // the error over both backgrounds is identical, including in gradients.
+    if prepared.is_some() && dither == 0. && palette.iter().all(|p| p.a == 255) {
+        diffuse::<3>(pixels, w, &pal, &nearest, maps, dither, &mut out);
+    } else {
+        diffuse::<DIM>(pixels, w, &pal, &nearest, maps, dither, &mut out);
+    }
+    out
+}
+
+fn diffuse<const N: usize>(pixels: &[RGBA], w: usize, pal: &[Color], nearest: &Nearest, maps: &Prepared, dither: f32, out: &mut [u8]) {
+    let Prepared { src, contrast, smooth, dithered, ids } = maps;
     let top = 255.0;
-    par::fill(&mut out, BAND * w, |offset, band| {
+    par::fill(out, BAND * w, |offset, band| {
         let y0 = offset / w;
         let mut table = if ids.is_empty() { Vec::new() } else { vec![(256u16, 0f32); band.len()] };
         let capacity = if table.is_empty() && dither == 0. { band.len().min(par::CHUNK) } else { 0 };
         let mut exact = HashMap::with_capacity(capacity);
-        let mut err = vec![[0f32; DIM]; (w + 2) * 2];
+        let mut err = vec![[0f32; N]; (w + 2) * 2];
         let mut hint = None;
         for y in y0..y0 + band.len() / w {
             let (cur, next) = ((y % 2) * (w + 2), ((y + 1) % 2) * (w + 2));
-            err[next..next + w + 2].fill([0.0; DIM]);
+            err[next..next + w + 2].fill([0.0; N]);
             let ltr = y % 2 == 0;
             for i in 0..w {
                 let x = if ltr { i } else { w - 1 - i };
                 let k = y * w + x;
                 let c = src[k];
-                if !dithered[k] {
+                if N == DIM && !dithered[k] {
                     band[k - offset] = nearest.find(&c, hint).0;
                     continue;
                 }
                 let e = err[cur + x + 1];
-                let (want, (j, d)) = if e == [0.0; DIM] {
+                let (want, (j, d)) = if e == [0.0; N] {
                     let hit = if table.is_empty() {
                         *exact.entry(pixels[k]).or_insert_with(|| nearest.find(&c, hint))
                     } else {
@@ -114,7 +126,7 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
                     };
                     (c, hit)
                 } else {
-                    let mut want: Color = std::array::from_fn(|ch| c[ch] + e[ch].clamp(-MAX_ERROR, MAX_ERROR));
+                    let mut want: Color = std::array::from_fn(|ch| c[ch] + e[ch % N].clamp(-MAX_ERROR, MAX_ERROR));
                     want[0] = want[0].clamp(0.0, top);
                     want[3] = want[3].clamp(0.0, top);
                     (want, nearest.find(&want, hint))
@@ -125,10 +137,10 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
                     continue;
                 }
                 let strength = if smooth[k] { dither.max(SMOOTH_DITHER) } else { dither * damping(contrast[k]) };
-                let q: Color = std::array::from_fn(|ch| (want[ch] - pal[j as usize][ch]) * strength);
+                let q: [f32; N] = std::array::from_fn(|ch| (want[ch] - pal[j as usize][ch]) * strength);
                 let (fwd, back): (isize, isize) = if ltr { (1, -1) } else { (-1, 1) };
                 let at = |dx: isize| (x as isize + 1 + dx) as usize;
-                for ch in 0..DIM {
+                for ch in 0..N {
                     err[cur + at(fwd)][ch] += q[ch] * 7.0 / 16.0;
                     err[next + at(back)][ch] += q[ch] * 3.0 / 16.0;
                     err[next + at(0)][ch] += q[ch] * 5.0 / 16.0;
@@ -137,7 +149,6 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
             }
         }
     });
-    out
 }
 
 /// Distance between two colors as seen over any background: alpha, and color premultiplied by alpha.

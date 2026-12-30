@@ -464,6 +464,10 @@ fn dist_scales(
     #[cfg(feature = "rayon")]
     let parallel = w * h <= 1_000_000 && !stop.may_stop();
     #[cfg(feature = "rayon")]
+    if parallel && rayon::current_thread_index().is_none() {
+        return Ok(pipelined_scales(rg, refstack, lin2, kernel));
+    }
+    #[cfg(feature = "rayon")]
     let mut work = Vec::new();
     let mut scales = Vec::with_capacity(refstack.len());
     for (i, rs) in refstack.iter().enumerate() {
@@ -489,6 +493,32 @@ fn dist_scales(
             .collect();
     }
     Ok(scales)
+}
+
+// Only overlap scales on a standalone comparison. Inside a candidate group
+// keep the existing indexed parallel iterator. Both reduce in scale order.
+#[cfg(feature = "rayon")]
+fn pipelined_scales(
+    rg: &super::gauss::RecursiveGaussian,
+    scales: &[RefScale],
+    planes: [Vec<f32>; 3],
+    kernel: Kernel,
+) -> Vec<ScaleAggregates> {
+    let Some((scale, rest)) = scales.split_first() else {
+        return Vec::new();
+    };
+    if rest.is_empty() {
+        return vec![dist_scale(rg, scale, planes, kernel)];
+    }
+    let (next, _, _) = downsample_planes(&planes, scale.width, scale.height);
+    let (head, tail) = rayon::join(
+        || dist_scale(rg, scale, planes, kernel),
+        || pipelined_scales(rg, rest, next, kernel),
+    );
+    let mut output = Vec::with_capacity(scales.len());
+    output.push(head);
+    output.extend(tail);
+    output
 }
 
 fn dist_scale(

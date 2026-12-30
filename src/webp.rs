@@ -26,7 +26,7 @@
 //! even where it is bigger than the JPEG, since WebP is what was asked for.
 
 mod early;
-use early::{Early, FirstRound};
+use early::Early;
 use rgb::{ComponentBytes, FromSlice};
 
 use crate::codec::{self, Error};
@@ -152,7 +152,7 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
         Ok((lossies, ahead))
     };
     let (png, lossies) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_source) } else { (png_search(), lossy_source()) };
-    let (mut png, (lossies, Early { probe, probe_ms, first })) = (png?, lossies?);
+    let (mut png, (lossies, Early { probe, probe_ms, rounds })) = (png?, lossies?);
     profile.png = tick() - t;
 
     let t = tick();
@@ -192,7 +192,7 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     // a lower target (alongside) is smaller still, so this one's size bounds the search safely
     let limit = if lossless.score >= target { lossless.file.len() } else { usize::MAX };
     let mut png_search = || again.then(|| search.compress(&Settings { target: Some(target), ..settings.clone() }).map_err(|e| e.to_string())).transpose();
-    let lossy_search = || lossies.search(target, limit, estimate, known, first).map_err(|e| e.to_string());
+    let lossy_search = || lossies.search(target, limit, estimate, known, rounds).map_err(|e| e.to_string());
     let (png_again, found) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_search) } else { (png_search(), lossy_search()) };
     drop(search);
     let found = found?;
@@ -263,7 +263,7 @@ fn photo_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp, Error
 
     let t = tick();
     let target = settings.target.unwrap_or_else(|| crate::jpeg::auto_target(w, h));
-    let found = lossies.search(target, usize::MAX, FIRST_PHOTO_QUALITY, Vec::new(), None)?;
+    let found = lossies.search(target, usize::MAX, FIRST_PHOTO_QUALITY, Vec::new(), early::Rounds::default())?;
     let lossy = found.best.or(found.closest).ok_or("no WebP quality to try")?;
     profile.lossy = tick() - t;
     let lossy_bytes = Some(lossy.file.len());
@@ -458,10 +458,10 @@ impl Lossies {
     /// The lowest quality whose file scores at least `target` (quality::search), aiming first at
     /// `estimate`; `known` files count as tried, and a file that falls short and is already `limit`
     /// bytes ends it.
-    fn search(&self, target: f64, limit: usize, estimate: f64, known: Vec<Lossy>, mut first: Option<FirstRound>) -> Result<Found<Lossy>, Error> {
+    fn search(&self, target: f64, limit: usize, estimate: f64, known: Vec<Lossy>, mut rounds: early::Rounds) -> Result<Found<Lossy>, Error> {
         quality::search(target, limit, estimate, SLOPE, known, |qualities| {
-            if let Some(round) = first.take().filter(|r| r.qualities == qualities) {
-                return round.result.map_err(Into::into);
+            if let Some(result) = rounds.take_matching(qualities) {
+                return result.map_err(Into::into);
             }
             self.tries(qualities, tuning(&self.options))
         })

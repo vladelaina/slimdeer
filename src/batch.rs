@@ -1,4 +1,4 @@
-//! Bounded scheduling for independent PNG inputs, with input-order results.
+//! Bounded scheduling for independent still images, with input-order results.
 //! One shared pool handles both the files and their internal image operations.
 use crate::{apng, par};
 
@@ -7,18 +7,29 @@ pub const MAX_FILES: usize = 3;
 /// Bound compressed data too, including profiles and ancillary chunks.
 pub const MAX_BYTES: usize = 12 * 1024 * 1024;
 
-/// Only still PNGs of at most one megapixel qualify for cross-file work.
-/// The normal decoder remains responsible for validating each file.
+/// Accept bounded JPEGs and still PNGs. A failed header check sends the
+/// input to the ordinary sequential decoder for its normal diagnostics.
 pub fn eligible(input: &[u8]) -> bool {
-    if input.len() < 33 || input.len() > MAX_BYTES || !input.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+    if input.len() > MAX_BYTES {
         return false;
     }
-    let w = u32::from_be_bytes(input[16..20].try_into().unwrap());
-    let h = u32::from_be_bytes(input[20..24].try_into().unwrap());
-    (1..=par::WORKING_PIXELS as u64).contains(&(u64::from(w) * u64::from(h))) && !apng::is_animated(input)
+    #[cfg(feature = "jpeg")]
+    if crate::jpeg::is_jpeg(input) {
+        return crate::jpeg::dimensions(input).is_some_and(|(w, h)| small(w, h));
+    }
+    if input.len() < 33 || !input.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return false;
+    }
+    let w = u32::from_be_bytes(input[16..20].try_into().unwrap()) as usize;
+    let h = u32::from_be_bytes(input[20..24].try_into().unwrap()) as usize;
+    small(w, h) && !apng::is_animated(input)
 }
 
-/// Run PNG or WebP compression on independent buffers. Use the ordinary
+fn small(w: usize, h: usize) -> bool {
+    (1..=par::WORKING_PIXELS).contains(&w.saturating_mul(h))
+}
+
+/// Process PNG, JPEG or WebP output in input order. Use the ordinary
 /// sequential path for oversized inputs, animations and other formats.
 pub fn map<T: AsRef<[u8]> + Sync, R: Send>(inputs: &[T], process: impl Fn(&[u8]) -> R + Sync + Send) -> Vec<R> {
     let mut results = Vec::with_capacity(inputs.len());
@@ -48,5 +59,18 @@ mod tests {
         inputs[0][16..24].fill(255);
         assert!(!eligible(&inputs[0]));
         assert!(!eligible(b"not a png"));
+    }
+
+    #[cfg(feature = "jpeg")]
+    #[test]
+    fn jpeg_headers_must_fit_before_grouping() {
+        let jpeg = mozjpeg::encode(&[80; 32 * 16], 32, 16, 1, &Default::default(), None, None).unwrap();
+        assert!(eligible(&jpeg));
+        assert!(!eligible(&jpeg[..9]));
+        assert!(!eligible(&[255, 216, 255]));
+        let mut large = jpeg;
+        let frame = large.windows(2).position(|pair| pair == [255, 194] || pair == [255, 192]).unwrap();
+        large[frame + 5..frame + 9].copy_from_slice(&[0x04, 0x00, 0x04, 0x00]);
+        assert!(!eligible(&large));
     }
 }

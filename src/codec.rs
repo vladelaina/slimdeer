@@ -5,6 +5,8 @@
 //! smallest bit depth the palette allows, and the best of a few row-filter strategies at a middling
 //! deflate level. Its sizes rank candidates; the file that ships goes through `optimize` (oxipng).
 
+mod filter;
+pub(crate) use filter::best_idat;
 use std::io::Cursor;
 
 use crate::RGBA;
@@ -42,18 +44,39 @@ pub(crate) fn rgba_of(data: &[u8], color_type: png::ColorType) -> Result<Vec<RGB
 }
 
 pub fn encode_palette(palette: &[RGBA], indices: &[u8], w: usize, h: usize) -> Vec<u8> {
+    write_palette(palette, indices, w, h, true)
+}
+
+/// Candidate encoders already run concurrently. Keep nested row work
+/// for the final still image, where there is no outer candidate group.
+pub(crate) fn encode_candidate(palette: &[RGBA], indices: &[u8], w: usize, h: usize) -> Vec<u8> {
+    write_palette(palette, indices, w, h, false)
+}
+
+fn write_palette(palette: &[RGBA], indices: &[u8], w: usize, h: usize, final_image: bool) -> Vec<u8> {
     let (palette, depth, rows) = pack(palette, indices, w);
     let mut png = start(w, h, depth, 3);
     palette_chunks(&mut png, &palette);
-    chunk(&mut png, b"IDAT", &best_idat(&rows, 1));
+    chunk(&mut png, b"IDAT", &filter::palette_idat(&rows, final_image));
     chunk(&mut png, b"IEND", &[]);
     png
 }
 
 /// Rough size of encode_palette's output (unfiltered, fast deflate), to rank candidates cheaply.
 pub fn palette_size_hint(palette: &[RGBA], indices: &[u8], w: usize) -> usize {
-    let (palette, _, rows) = pack(palette, indices, w);
-    compress_to_vec_zlib(&filter_rows(&rows, 1, Strategy::Fixed(0)), 1).len() + palette.len() * 4
+    let raw = if palette.len() > 16 && palette.iter().all(|p| p.a == 255) {
+        // Identity order, one index per byte. Prefix the None filter directly.
+        let mut raw = Vec::with_capacity(indices.len() + indices.len() / w);
+        for row in indices.chunks_exact(w) {
+            raw.push(0);
+            raw.extend_from_slice(row);
+        }
+        raw
+    } else {
+        let (_, _, rows) = pack(palette, indices, w);
+        filter::unfiltered(&rows)
+    };
+    compress_to_vec_zlib(&raw, 1).len() + palette.len() * 4
 }
 
 /// The palette reordered for tRNS (translucent entries first), its bit depth, and packed rows.
@@ -83,6 +106,9 @@ pub(crate) fn palette_order(palette: &[RGBA]) -> (Vec<RGBA>, Vec<u8>, u8) {
 
 /// Rows of `w` indices, renumbered and packed at `depth` bits.
 pub(crate) fn packed_rows(indices: &[u8], w: usize, renumber: &[u8], depth: u8) -> Vec<Vec<u8>> {
+    if depth == 8 && renumber.iter().enumerate().all(|(old, &new)| old == new as usize) {
+        return indices.chunks_exact(w).map(<[u8]>::to_vec).collect();
+    }
     let (depth, per_byte) = (depth as usize, 8 / depth as usize);
     indices
         .chunks_exact(w)
@@ -218,75 +244,24 @@ pub(crate) fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend_from_slice(&crc.to_be_bytes());
 }
 
-#[derive(Clone, Copy)]
-enum Strategy {
-    Fixed(u8), // the same PNG filter type on every row
-    Adaptive,  // per row, the filter with the smallest sum of absolute (signed) bytes
-}
-
-/// The filter strategy that deflates smallest at miniz level 4. No harder pass: the final file is
-/// recompressed by `optimize` anyway.
-pub(crate) fn best_idat(rows: &[Vec<u8>], bpp: usize) -> Vec<u8> {
-    let strategies = [Strategy::Fixed(0), Strategy::Fixed(1), Strategy::Fixed(2), Strategy::Fixed(4), Strategy::Adaptive];
-    let encode = |&s: &Strategy| compress_to_vec_zlib(&filter_rows(rows, bpp, s), 4);
-    // Keep strategy order for equal-length files and bound concurrent deflate buffers.
-    if cfg!(feature = "parallel") && (8_192..=crate::par::WORKING_PIXELS).contains(&(rows.len() * rows.first().map_or(0, Vec::len))) {
-        crate::par::map(&strategies, encode).into_iter().min_by_key(Vec::len).unwrap()
-    } else {
-        strategies.iter().map(encode).min_by_key(Vec::len).unwrap()
-    }
-}
-
-fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rows.iter().map(|r| r.len() + 1).sum());
-    let zero = vec![0u8; rows.first().map_or(0, |r| r.len())];
-    let mut candidate = Vec::new();
-    for (y, row) in rows.iter().enumerate() {
-        let prev = if y == 0 { &zero } else { &rows[y - 1] };
-        let kind = match strategy {
-            Strategy::Fixed(k) => k,
-            Strategy::Adaptive => (0..5u8)
-                .min_by_key(|&k| {
-                    apply(k, row, prev, bpp, &mut candidate);
-                    candidate.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum::<u64>()
-                })
-                .unwrap(),
-        };
-        apply(kind, row, prev, bpp, &mut candidate);
-        out.push(kind);
-        out.extend_from_slice(&candidate);
-    }
-    out
-}
-
-fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut Vec<u8>) {
-    out.clear();
-    match kind {
-        0 => return out.extend_from_slice(row),
-        1 => {
-            out.extend_from_slice(&row[..bpp.min(row.len())]);
-            out.extend(row.iter().skip(bpp).zip(row).map(|(a, b)| a.wrapping_sub(*b)));
-            return;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn direct_index_rows_require_identity_order_and_eight_bits() {
+        for count in [2, 4, 16, 17, 256] {
+            let mut palette: Vec<_> = (0..count).map(|i| RGBA::new(i as u8, 0, 0, 255)).collect();
+            let indices: Vec<_> = (0..33 * 5).map(|i| (i % count) as u8).collect();
+            for alpha in [255, 0] {
+                palette[1].a = alpha;
+                let (_, _, rows) = pack(&palette, &indices, 33);
+                let expected = compress_to_vec_zlib(&filter::unfiltered(&rows), 1).len() + 4 * palette.len();
+                assert_eq!(palette_size_hint(&palette, &indices, 33), expected);
+                let file = encode_palette(&palette, &indices, 33, 5);
+                assert_eq!(file, encode_candidate(&palette, &indices, 33, 5));
+                let result = decode(&file).unwrap();
+                assert!(result.pixels.iter().zip(&indices).all(|(p, &i)| *p == palette[i as usize]));
+            }
         }
-        2 => return out.extend(row.iter().zip(prev).map(|(a, b)| a.wrapping_sub(*b))),
-        _ => {}
-    }
-    for i in 0..row.len() {
-        let (a, b) = (if i >= bpp { row[i - bpp] } else { 0 }, prev[i]);
-        let c = if i >= bpp { prev[i - bpp] } else { 0 };
-        let predicted = if kind == 3 { ((a as u16 + b as u16) / 2) as u8 } else { paeth(a, b, c) };
-        out.push(row[i].wrapping_sub(predicted));
-    }
-}
-
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let p = a as i16 + b as i16 - c as i16;
-    let (pa, pb, pc) = ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
     }
 }

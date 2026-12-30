@@ -43,7 +43,7 @@ use fast_ssim2::{PixelDescriptor, PixelSlice, Ssimulacra2Config, Ssimulacra2Refe
 use rgb::ComponentBytes;
 
 use crate::apng::{self, Timing};
-use crate::codec::encode_palette;
+use crate::codec::{encode_candidate, encode_palette};
 use crate::palette::{self, fits_palette, refine_palette, wu_palette};
 use crate::remap::{prefer_neighbours, remap};
 use crate::{par, Settings, RGBA};
@@ -498,7 +498,7 @@ fn run_frames(pixels: &[RGBA], w: usize, h: usize, animation: Option<(usize, &Ti
     };
     let score = full.evaluate(colors, variant)?;
     let preview_score = preview.evaluate(colors, variant)?; // already scored on the way here
-    let png = full.encoded((colors, variant)).to_vec();
+    let png = full.encoded_with((colors, variant), encode_palette).to_vec();
     let report = Report {
         target,
         colors,
@@ -567,6 +567,9 @@ fn downscale(pixels: &[RGBA], w: usize, h: usize, k: usize, sample: bool) -> (Ve
         let out = (0..sh).flat_map(|y| (0..sw).map(move |x| pixels[(y * k + k / 2) * w + x * k + k / 2])).collect();
         return (out, sw, sh);
     }
+    if k == 2 && sw > 0 && pixels.iter().all(|p| p.a == 255) {
+        return (half_opaque(pixels, w, sw, sh), sw, sh);
+    }
     let mut out = Vec::with_capacity(sw * sh);
     for y in 0..sh {
         for x in 0..sw {
@@ -586,6 +589,24 @@ fn downscale(pixels: &[RGBA], w: usize, h: usize, k: usize, sample: bool) -> (Ve
         }
     }
     (out, sw, sh)
+}
+
+// The alpha factors cancel for an opaque 2×2 block. Integer averaging
+// keeps the original truncation and excludes unmatched edge pixels.
+fn half_opaque(pixels: &[RGBA], w: usize, sw: usize, sh: usize) -> Vec<RGBA> {
+    let mut out = vec![RGBA::new(0, 0, 0, 255); sw * sh];
+    par::fill(&mut out, sw * 16, |offset, part| {
+        for (dy, row) in part.chunks_exact_mut(sw).enumerate() {
+            let top = (offset / sw + dy) * 2 * w;
+            let (a, b) = pixels[top..top + 2 * w].split_at(w);
+            for (x, p) in row.iter_mut().enumerate() {
+                let block = [a[x * 2], a[x * 2 + 1], b[x * 2], b[x * 2 + 1]];
+                let avg = |v: [u8; 4]| (v.into_iter().map(u16::from).sum::<u16>() / 4) as u8;
+                *p = RGBA::new(avg(block.map(|p| p.r)), avg(block.map(|p| p.g)), avg(block.map(|p| p.b)), 255);
+            }
+        }
+    });
+    out
 }
 
 struct Search<'p> {
@@ -1001,6 +1022,10 @@ impl<'p> Search<'p> {
     }
 
     fn encoded(&mut self, key: (u32, Variant)) -> &[u8] {
+        self.encoded_with(key, encode_candidate)
+    }
+
+    fn encoded_with(&mut self, key: (u32, Variant), still: impl FnOnce(&[RGBA], &[u8], usize, usize) -> Vec<u8>) -> &[u8] {
         let (w, h, t0) = (self.w, self.h, self.tick());
         if self.evaluations[&key].png.is_none() {
             if self.evaluations[&key].indices.is_empty() {
@@ -1010,7 +1035,7 @@ impl<'p> Search<'p> {
             let e = self.evaluations.get_mut(&key).unwrap();
             e.png = Some(match self.timing {
                 Some(timing) => apng::encode(&e.palette, &e.indices, w, h, timing),
-                None => encode_palette(&e.palette, &e.indices, w, h),
+                None => still(&e.palette, &e.indices, w, h),
             });
             if self.frames > 1 && e.score.is_some() {
                 e.indices = Vec::new();

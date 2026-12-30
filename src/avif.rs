@@ -197,13 +197,18 @@ pub fn compress_avif(input: &[u8], settings: &Settings) -> Result<CompressedAvif
     let tick = || settings.clock.map_or(0.0, |c| c());
     let t = tick();
     let (pixels, w, h, color, photo) = decode(input)?;
-    let target = match settings.target {
-        Some(target) => target,
-        None if photo => PHOTO_TARGET,
-        None => (search::auto_target(&pixels, w, h, settings)? - PNG_GAP).max(PHOTO_TARGET),
-    };
     let small = w * h <= SMALL_PIXELS;
-    let source = Source::new(&pixels, w, h, color, small)?;
+    let make_source = || Source::new(&pixels, w, h, color, small);
+    let auto = || search::auto_target(&pixels, w, h, settings).map(|score| (score - PNG_GAP).max(PHOTO_TARGET));
+    let (target, source) = match settings.target {
+        Some(t) => (t, make_source()?),
+        None if photo => (PHOTO_TARGET, make_source()?),
+        None if cfg!(feature = "parallel") && w * h <= par::WORKING_PIXELS => {
+            let (target, source) = par::join(|| auto().map_err(|e| e.to_string()), || make_source().map_err(|e| e.to_string()));
+            (target?, source?)
+        }
+        None => (auto()?, make_source()?),
+    };
     drop(pixels);
     let decode_ms = tick() - t;
 
@@ -383,13 +388,23 @@ impl Source {
         }
     }
 
+    fn scout(&self, qualities: &[u32]) -> Result<Vec<Attempt>, Error> {
+        // With three encoders in flight, leave workers available for scoring.
+        let attempts = par::map(qualities, |&quality| -> Result<_, String> {
+            let (mut attempt, pixels) = self.encode(SEARCH, quality, Some(4)).map_err(|e| e.to_string())?;
+            attempt.score = self.scorer.score(&pixels).map_err(|e| e.to_string())?;
+            Ok(attempt)
+        });
+        Ok(attempts.into_iter().collect::<Result<_, _>>()?)
+    }
+
     /// Files at `setting`, one per quality, encoded at once (as many as fit in ENCODED_AT_ONCE),
     /// then scored as SCORED_AT_ONCE allows.
     fn attempts(&self, setting: Setting, qualities: &[u32]) -> Result<Vec<Attempt>, Error> {
         let encode_at_once = (ENCODED_AT_ONCE / (self.w * self.h)).max(1);
         let mut encoded = Vec::new();
         for some in qualities.chunks(encode_at_once) {
-            encoded.extend(par::map(some, |&quality| self.encode(setting, quality).map_err(|e| e.to_string())));
+            encoded.extend(par::map(some, |&quality| self.encode(setting, quality, None).map_err(|e| e.to_string())));
         }
         let encoded = encoded.into_iter().collect::<Result<Vec<_>, _>>()?;
         let score_at_once = (SCORED_AT_ONCE / self.scorer.scored_pixels()).max(1);
@@ -399,7 +414,7 @@ impl Source {
     }
 
     /// One file, and its pixels as shown (its score still to come).
-    fn encode(&self, setting: Setting, quality: u32) -> Result<(Attempt, Vec<RGBA>), Error> {
+    fn encode(&self, setting: Setting, quality: u32, thread_limit: Option<usize>) -> Result<(Attempt, Vec<RGBA>), Error> {
         let (yuv, alpha) = match setting.depth {
             8 => (self.yuv8.as_ref().ok_or("no 8-bit YUV")?, self.alpha8.as_ref()),
             _ => (&self.yuv10, self.alpha10.as_ref()),
@@ -418,11 +433,15 @@ impl Source {
             tiles_log2: (0, 0),
             cicp: self.color.cicp,
         };
-        let color = aom::encode(&planes, self.w, self.h, setting.depth, &options)?;
+        let encode = |planes: &[&[u16]], options: &aom::Options| match thread_limit {
+            Some(n) => aom::encode_with_thread_limit(planes, self.w, self.h, setting.depth, options, n),
+            None => aom::encode(planes, self.w, self.h, setting.depth, options),
+        };
+        let color = encode(&planes, &options)?;
         let alpha = match alpha {
             Some(plane) => {
                 let options = aom::Options { quantizer: linear_quantizer(quality), tune: Some(aom::Tune::Psnr), ..options };
-                Some(aom::encode(&[plane], self.w, self.h, setting.depth, &options)?)
+                Some(encode(&[plane], &options)?)
             }
             None => None,
         };

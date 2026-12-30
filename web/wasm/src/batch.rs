@@ -40,13 +40,15 @@ pub fn compress_batch(inputs: Vec<js_sys::Uint8Array>, webp: bool) -> Result<Vec
     }
     let buffers: Vec<_> = inputs.iter().map(|a| a.to_vec()).collect();
     if !buffers.iter().all(|bytes| batch::eligible(bytes)) {
-        return Err(JsError::new("expected small still PNGs"));
+        return Err(JsError::new("expected small still PNGs or JPEGs"));
     }
     let settings = super::settings(None, None);
     Ok(batch::map(&buffers, |bytes| {
         let start = js_sys::Date::now();
         let result = if webp {
             slimdeer::compress_webp(bytes, &settings).map(|out| (out.json(), out.webp))
+        } else if slimdeer::jpeg::is_jpeg(bytes) {
+            slimdeer::compress_jpeg(bytes, &settings).map(|out| (out.json(), out.jpeg))
         } else {
             slimdeer::compress(bytes, &settings).map(|out| (out.json(), out.png))
         };

@@ -111,6 +111,12 @@ extern "C" {
 /// Checks everything libaom would refuse. Any number can run at once, each on rayon's threads with
 /// the parallel feature (src/workers.rs).
 pub fn encode(planes: &[&[u16]], width: usize, height: usize, depth: u8, options: &Options) -> Result<Encoded, Error> {
+    encode_with_thread_limit(planes, width, height, depth, options, workers::count())
+}
+
+/// Limit one encoder when several candidates run together. Keep libaom
+/// in multithreaded mode even in a one-worker pool to preserve its output.
+pub fn encode_with_thread_limit(planes: &[&[u16]], width: usize, height: usize, depth: u8, options: &Options, limit: usize) -> Result<Encoded, Error> {
     if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
         return Err(Error(format!("AV1 can't hold {width} × {height} pixels: at most {MAX_SIDE} a side")));
     }
@@ -140,7 +146,7 @@ pub fn encode(planes: &[&[u16]], width: usize, height: usize, depth: u8, options
         speed: options.speed as c_int,
         tune: options.tune.map_or(-1, |t| t as c_int),
         screen: options.screen as c_int,
-        threads: workers::count() as c_int,
+        threads: workers::count().min(limit.max(2)) as c_int,
         tile_rows_log2: options.tiles_log2.0 as c_int,
         tile_cols_log2: options.tiles_log2.1 as c_int,
         color_primaries: options.cicp.color_primaries as c_int,

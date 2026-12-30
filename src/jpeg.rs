@@ -22,11 +22,12 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
+mod search;
+
 use crate::codec::Error;
-use crate::par;
-use crate::quality::{self, Tried};
-use crate::search::{Scorer, AUTO_CAP};
+use crate::search::AUTO_CAP;
 use crate::{Settings, RGBA};
+use search::Attempt;
 
 /// The automatic target at one megapixel, and how much lower it is per natural-log step in size:
 /// 74.5 at 0.5 MP, 70.1 at 2 MP, 64.4 at 12 MP.
@@ -60,10 +61,20 @@ pub fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xff, 0xd8, 0xff])
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Photo, Error> {
+fn header(bytes: &[u8]) -> Result<JpegDecoder<ZCursor<&[u8]>>, Error> {
     let options = DecoderOptions::default().set_max_width(mozjpeg::MAX_SIDE).set_max_height(mozjpeg::MAX_SIDE);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers().map_err(unreadable)?;
+    Ok(decoder)
+}
+
+/// Inspect the same frame header the real decoder uses before admitting a batch.
+pub(crate) fn dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
+    header(bytes).ok()?.dimensions()
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Photo, Error> {
+    let decoder = header(bytes)?;
     let gray = match decoder.input_colorspace() {
         Some(ColorSpace::Luma) => true,
         Some(ColorSpace::YCbCr | ColorSpace::RGB) => false,
@@ -102,7 +113,8 @@ pub struct CompressedJpeg {
     /// "hit", "miss" (no quality reaches the target; the closest), or "original" (nothing smaller
     /// than the input reaches it, so the input).
     pub outcome: &'static str,
-    /// Milliseconds: decoding and scoring the input, and the search (zero without Settings::clock).
+    /// Milliseconds for input preparation and the remaining search (zero without Settings::clock).
+    /// Preparation includes first-round encodes that overlap reference construction.
     pub ms: (f64, f64),
 }
 
@@ -123,58 +135,21 @@ impl CompressedJpeg {
     }
 }
 
-/// One file the search tried.
-struct Attempt {
-    quality: u32,
-    file: Vec<u8>,
-    score: f64,
-}
-
-impl Tried for Attempt {
-    fn quality(&self) -> u32 {
-        self.quality
-    }
-    fn score(&self) -> f64 {
-        self.score
-    }
-    fn size(&self) -> usize {
-        self.file.len()
-    }
-}
-
 /// Compresses one JPEG file: the lowest quality that reaches the target (see the module docs).
 pub fn compress_jpeg(input: &[u8], settings: &Settings) -> Result<CompressedJpeg, Error> {
     let tick = || settings.clock.map_or(0.0, |c| c());
     let t = tick();
     let photo = decode(input)?;
     let (w, h) = (photo.width, photo.height);
-    let scorer = Scorer::new(&photo.pixels, w, h)?;
-    let samples: Vec<u8> = if photo.gray { photo.pixels.iter().map(|p| p.r).collect() } else { photo.pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect() };
-    let components = if photo.gray { 1 } else { 3 };
-    let icc = photo.icc.as_deref().filter(|icc| !is_srgb(icc));
-    let exif = (photo.orientation != 1).then(|| orientation_exif(photo.orientation));
-    // A round's files are encoded and decoded at once (each on one thread), then scored as many at
-    // once as fit in SCORED_AT_ONCE (scoring is parallel itself).
-    let ours = mozjpeg::Options { quality: 75, quant_table: Some(2), full_chroma: false, progressive: true };
-    let attempts = |qualities: &[u32]| -> Result<Vec<Attempt>, Error> {
-        let files = par::map(qualities, |&q| -> Result<_, String> {
-            let file =
-                mozjpeg::encode(&samples, w, h, components, &mozjpeg::Options { quality: q as u8, ..ours }, icc, exif.as_deref()).map_err(|e| e.to_string())?;
-            let pixels = decode(&file).map_err(|e| e.to_string())?.pixels;
-            Ok((q, file, pixels))
-        });
-        let files = files.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let at_once = (SCORED_AT_ONCE / scorer.scored_pixels()).max(1);
-        let scores: Vec<_> = files.chunks(at_once).flat_map(|some| par::map(some, |(_, _, pixels)| scorer.score(pixels).map_err(|e| e.to_string()))).collect();
-        files.into_iter().zip(scores).map(|((quality, file, _), score)| Ok(Attempt { quality, file, score: score? })).collect()
-    };
+    let encoder = search::Encoder::new(&photo);
+    let (scorer, first) = encoder.prepare()?;
     let target = match settings.target {
         Some(target) => target,
         None => auto_target(w, h),
     };
     let decode_ms = tick() - t;
     let t = tick();
-    let found = quality::search(target, input.len(), FIRST_QUALITY, SLOPE, Vec::new(), attempts)?;
+    let found = encoder.search(&scorer, first, target, input.len())?;
     let ms = (decode_ms, tick() - t);
     let (tries, rounds) = (found.tries, found.rounds);
     let compressed = |a: Attempt, outcome| CompressedJpeg { quality: Some(a.quality), score: a.score, jpeg: a.file, target, tries, rounds, outcome, ms };

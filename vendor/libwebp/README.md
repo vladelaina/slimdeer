@@ -8,11 +8,15 @@ same bytes for the same input, as slimdeer's PNG output does.
 ## What is here
 
 - `libwebp/`: from the libwebp v1.6.0 release (github.com/webmproject/libwebp, tag v1.6.0; the
-  tarball's SHA-256 is 93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136), unmodified:
+  tarball's SHA-256 is 93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136):
   `src/dec`, `src/dsp`, `src/enc`, `src/utils`, the public headers slimdeer's code includes from
   `src/webp`, `sharpyuv`, and AUTHORS, COPYING and PATENTS. Left out: the SIMD files (`*_sse2.c`,
   `*_sse41.c`, `*_avx2.c`, `*_neon.c`, `*_msa.c`, `*_mips*.c`, never built here), mux, demux, the
   tools and the build files. Added: an empty `src/webp/config.h` (below).
+- The local change in `src/enc/filter_enc.c` uses `glue/filter_ssim.h` for
+  filter selection. It factors the 7×7 integer kernel into two passes and
+  reuses identical planes within a macroblock. It keeps the reference SSIM
+  calculation and the original order of floating-point additions.
 - `glue/slimdeer_webp.c`: entry points with plain arguments (encode, decode, free, and a source
   picture converted to YUV once), so the Rust side declares none of libwebp's structs.
 - `src/lib.rs`: the Rust API (`encode_lossy`, `encode_lossless`, `encode_near_lossless`, `decode`;

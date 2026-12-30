@@ -21,11 +21,12 @@ pub(super) struct Attempts<'a> {
     setting: Setting,
     saved: Vec<(Key, Attempt)>,
     remaining: usize,
+    first: bool,
 }
 
 impl<'a> Attempts<'a> {
     pub(super) fn new(source: &'a Source, setting: Setting) -> Self {
-        Self { source, setting, saved: Vec::new(), remaining: 8 * 1024 * 1024 }
+        Self { source, setting, saved: Vec::new(), remaining: 8 * 1024 * 1024, first: true }
     }
 
     pub(super) fn round(&mut self, qualities: &[u32]) -> Result<Vec<Attempt>, Error> {
@@ -39,7 +40,14 @@ impl<'a> Attempts<'a> {
                 missing.push(q);
             }
         }
-        let fresh = self.source.attempts(self.setting, &missing)?;
+        // Only the first speed-8 scout on 0.5–1 MP images uses this schedule.
+        // Deduplication, final encoding and the small-image settings are unchanged.
+        let scout = std::mem::take(&mut self.first) && self.setting == super::SEARCH;
+        let fresh = if cfg!(feature = "parallel") && scout && missing.len() > 1 && self.source.scorer.scored_pixels() <= par::WORKING_PIXELS {
+            self.source.scout(&missing)?
+        } else {
+            self.source.attempts(self.setting, &missing)?
+        };
         // Reconstruct the requested order and quality labels before the search
         // updates its bounds, tie breaks, trial count or slope estimate.
         let output = qualities

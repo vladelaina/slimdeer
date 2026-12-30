@@ -60,14 +60,10 @@ pub(crate) fn search_spread<T: Tried, E>(
     let mut tried: BTreeMap<u32, T> = known.into_iter().map(|t| (t.quality(), t)).collect();
     let (mut tries, mut rounds) = (0, 0);
     loop {
-        let hi = tried.values().filter(|t| t.score() >= target).map(|t| t.quality()).min();
-        let lo = tried.values().filter(|t| t.score() < target && hi.is_none_or(|h| t.quality() < h)).map(|t| t.quality()).max();
-        let ends = |q: Option<u32>| q.map(|q| (q as i32, Some(tried[&q].score())));
-        let (lo, hi) = (ends(lo).unwrap_or((-1, None)), ends(hi).unwrap_or((101, None)));
-        if hi.0 - lo.0 <= 1 || (lo.0 >= 0 && tried[&(lo.0 as u32)].size() >= limit) {
+        let qualities = next_round(tried.values(), target, limit, estimate, slope, spread);
+        if qualities.is_empty() {
             break;
         }
-        let qualities: Vec<u32> = round(lo, hi, target, estimate, slope, spread).into_iter().filter(|q| !tried.contains_key(q)).collect();
         for file in encode(&qualities)? {
             tried.insert(file.quality(), file);
         }
@@ -80,8 +76,29 @@ pub(crate) fn search_spread<T: Tried, E>(
     Ok(Found { best, closest, scores, tries, rounds })
 }
 
-/// With no tried qualities the first round depends only on the estimate.
+// Shared with WebP's speculative round. Only the regular search can decide
+// whether the actual target and size limit call for the same qualities.
+fn next_round<'a, T: Tried + 'a>(tried: impl Iterator<Item = &'a T> + Clone, target: f64, limit: usize, estimate: f64, slope: f64, spread: i32) -> Vec<u32> {
+    let hi = tried.clone().filter(|t| t.score() >= target).min_by_key(|t| t.quality());
+    let lo = tried.clone().filter(|t| t.score() < target && hi.is_none_or(|h| t.quality() < h.quality())).max_by_key(|t| t.quality());
+    if lo.is_some_and(|t| t.size() >= limit) {
+        return Vec::new();
+    }
+    let end = |v: &T| (v.quality() as i32, Some(v.score()));
+    let (lo, hi) = (lo.map(end).unwrap_or((-1, None)), hi.map(end).unwrap_or((101, None)));
+    if hi.0 - lo.0 <= 1 {
+        return Vec::new();
+    }
+    round(lo, hi, target, estimate, slope, spread).into_iter().filter(|&q| !tried.clone().any(|t| t.quality() == q)).collect()
+}
+
 #[cfg(feature = "webp")]
+pub(crate) fn after_initial<T: Tried>(first: &[T], target: f64, estimate: f64, slope: f64) -> Vec<u32> {
+    next_round(first.iter(), target, usize::MAX, estimate, slope, SPREAD)
+}
+
+/// With no tried qualities the first round depends only on the estimate.
+#[cfg(any(feature = "webp", feature = "jpeg"))]
 pub(crate) fn initial(estimate: f64) -> Vec<u32> {
     round((-1, None), (101, None), 0., estimate, 1., SPREAD)
 }

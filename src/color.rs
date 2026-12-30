@@ -213,7 +213,6 @@ impl Nearest {
     /// Palette index and distance; `hint` (a likely answer, e.g. the neighbour's) only speeds it up.
     /// On a tie the hint wins, then the entry the outward search reaches first.
     pub fn find(&self, c: &Color, hint: Option<u8>) -> (u8, f32) {
-        let k = key(c);
         let (mut best, mut dist) = match hint {
             Some(i) => {
                 let p = self.position[i as usize];
@@ -225,31 +224,41 @@ impl Nearest {
             }
             None => (0, f32::MAX),
         };
+        let k = key(c);
         let start = self.start(k);
         let opaque = self.opaque && c[..3] == c[3..];
-        let (mut lo, mut hi) = (start, start);
-        loop {
-            let below = lo > 0 && (k - self.keys[lo - 1]).powi(2) < 3.0 * dist;
-            let above = hi < self.keys.len() && (self.keys[hi] - k).powi(2) < 3.0 * dist;
-            if !below && !above {
-                break;
-            }
-            for p in [below.then(|| lo - 1), above.then_some(hi)].into_iter().flatten() {
-                if opaque {
-                    // The second background repeats the same three squares. Preserve the
-                    // six-term addition order, including its f32 rounding and tie breaks.
-                    let q = &self.colors[p];
-                    let [x, y, z] = [0, 1, 2].map(|i| (c[i] - q[i]) * (c[i] - q[i]));
-                    let d = (x + y + z + x + y + z) * 0.5;
-                    if d < dist {
-                        (best, dist) = (p, d);
-                    }
-                } else if let Some(d) = distance_below(c, &self.colors[p], dist) {
-                    (best, dist) = (p, d);
+        let consider = |p: usize, best: &mut usize, dist: &mut f32| {
+            let q = &self.colors[p];
+            if opaque {
+                // Both backgrounds have the same three squares. Keep the six
+                // original additions and the hint's priority on exact ties.
+                let [x, y, z] = [0, 1, 2].map(|i| (c[i] - q[i]) * (c[i] - q[i]));
+                let d = (x + y + z + x + y + z) * 0.5;
+                if d < *dist {
+                    (*best, *dist) = (p, d);
                 }
+            } else if let Some(d) = distance_below(c, q, *dist) {
+                (*best, *dist) = (p, d);
             }
-            lo -= below as usize;
-            hi += above as usize;
+        };
+        let (mut lo, mut hi) = (start, start);
+        // Bounds only shrink. Once a side is out of reach it stays out.
+        // Use the same bound on both sides of a pair to preserve visit order.
+        let (mut left, mut right) = (true, true);
+        while left || right {
+            let bound = 3.0 * dist;
+            if left && lo > 0 && (k - self.keys[lo - 1]).powi(2) < bound {
+                lo -= 1;
+                consider(lo, &mut best, &mut dist);
+            } else {
+                left = false;
+            }
+            if right && hi < self.keys.len() && (self.keys[hi] - k).powi(2) < bound {
+                consider(hi, &mut best, &mut dist);
+                hi += 1;
+            } else {
+                right = false;
+            }
         }
         (self.order[best], dist)
     }

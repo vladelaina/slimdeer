@@ -15,6 +15,14 @@ pub enum Format {
 }
 
 impl Format {
+    pub fn own(jpeg: bool) -> Self {
+        if jpeg {
+            Self::Jpeg
+        } else {
+            Self::Png
+        }
+    }
+
     pub fn named(name: &str) -> Option<Format> {
         match name.to_ascii_lowercase().as_str() {
             "png" => Some(Format::Png),

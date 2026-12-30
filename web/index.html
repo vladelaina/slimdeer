@@ -807,7 +807,7 @@ function enter(f) {
 
 async function compress(f, to) {
   const j = (f.jobs[to] ??= { status: "queued" });
-  const batchable = !f.jpeg && (to === "png" || to === "webp") && f.width > 0 && f.height > 0
+  const batchable = (to === (f.jpeg ? "jpeg" : "png") || to === "webp") && f.width > 0 && f.height > 0
     && f.width * f.height <= 1e6 && f.size <= 12 * 1024 * 1024 && (to !== "webp" || Math.max(f.width, f.height) <= 16383);
   const data = await run(`${f.id}:${to}`, f.bytes, to, batchable, () => {
     j.status = "busy";

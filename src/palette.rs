@@ -8,6 +8,9 @@ use crate::color::{distance, to_color, to_rgba, Color, Nearest, DIM};
 use crate::{par, RGBA};
 
 mod cache;
+mod cuts;
+mod median;
+use median::median_cut;
 mod histogram;
 use histogram::{entries, histogram};
 mod online;
@@ -59,95 +62,6 @@ impl Quantizer {
         }
         palette
     }
-}
-
-/// Weighted mean and squared error of a set of entries.
-fn stats(entries: &[(Color, f32)]) -> (Color, f64) {
-    let (mut sum, mut sq, mut total) = ([0f64; DIM], 0f64, 0f64);
-    for (c, w) in entries {
-        let w = *w as f64;
-        total += w;
-        for k in 0..DIM {
-            sum[k] += w * c[k] as f64;
-            sq += w * (c[k] as f64).powi(2);
-        }
-    }
-    let mean: [f64; DIM] = sum.map(|s| s / total.max(1e-9));
-    let sse = sq - total * mean.iter().map(|m| m * m).sum::<f64>();
-    (mean.map(|m| m as f32), sse.max(0.0))
-}
-
-// A constant channel range lets the compiler unroll the common opaque case.
-fn widest<const FIRST: usize>(entries: &[Entry], mean: &Color) -> usize {
-    let mut var = [0f64; DIM];
-    for (c, w) in entries {
-        for ch in FIRST..DIM {
-            let delta = (c[ch] - mean[ch]) as f64;
-            var[ch] += *w as f64 * delta * delta;
-        }
-    }
-    (FIRST..DIM).max_by(|&a, &b| var[a].total_cmp(&var[b])).unwrap()
-}
-
-/// Up to `k` box means: the box with the largest squared error splits next, along its widest
-/// channel (by weighted variance), where the two halves' squared error along it is smallest.
-fn median_cut(entries: &mut [Entry], k: usize, mut history: Option<&mut cache::Cuts>) -> Vec<Color> {
-    // Opaque entries repeat the coordinates over the two backgrounds. max_by keeps
-    // the last equal variance, so compute only the second copy in that case.
-    let first = if entries.iter().all(|e| e.0[..3] == e.0[3..]) { 3 } else { 0 };
-    let mut boxes: Vec<(usize, usize, Color, f64)> = Vec::new();
-    let (mean, sse) = stats(entries);
-    boxes.push((0, entries.len(), mean, sse));
-    while boxes.len() < k {
-        let Some(b) = (0..boxes.len()).filter(|&b| boxes[b].1 - boxes[b].0 > 1 && boxes[b].3 > 0.0).max_by(|&a, &b| boxes[a].3.total_cmp(&boxes[b].3)) else {
-            break;
-        };
-        let (start, end, mean, _) = boxes[b];
-        let part = &mut entries[start..end];
-        let ch = if first == 3 { widest::<3>(part, &mean) } else { widest::<0>(part, &mean) };
-        part.sort_unstable_by(|a, b| a.0[ch].total_cmp(&b.0[ch]));
-        // prefix sums along the channel: the split minimizing the halves' summed squared error
-        let (mut w_all, mut x_all, mut xx_all) = (0f64, 0f64, 0f64);
-        for (c, w) in part.iter() {
-            let (w, x) = (*w as f64, c[ch] as f64);
-            w_all += w;
-            x_all += w * x;
-            xx_all += w * x * x;
-        }
-        let (mut wl, mut xl, mut xxl) = (0f64, 0f64, 0f64);
-        let (mut split, mut best) = (part.len() / 2, f64::MAX);
-        for i in 1..part.len() {
-            let (c, w) = &part[i - 1];
-            let (w, x) = (*w as f64, c[ch] as f64);
-            wl += w;
-            xl += w * x;
-            xxl += w * x * x;
-            if part[i].0[ch] == part[i - 1].0[ch] {
-                continue;
-            }
-            let (wr, xr, xxr) = (w_all - wl, x_all - xl, xx_all - xxl);
-            let cost = (xxl - xl * xl / wl.max(1e-9)) + (xxr - xr * xr / wr.max(1e-9));
-            if cost < best {
-                (split, best) = (i, cost);
-            }
-        }
-        if best == f64::MAX {
-            // Even an unsuccessful sort can permute equal colors. Replay only earlier cuts.
-            history = None;
-            boxes[b].3 = 0.0; // all equal along the widest channel: can't split
-            continue;
-        }
-        let (lm, ls) = stats(&part[..split]);
-        let (rm, rs) = stats(&part[split..]);
-        if let Some(cuts) = history.as_deref_mut() {
-            if !cuts.record(b, start, part, lm, rm) {
-                history = None;
-            }
-        }
-        boxes[b] = (start, start + split, lm, ls);
-        boxes.push((start + split, end, rm, rs));
-    }
-    boxes.into_iter().map(|b| b.2).collect()
 }
 
 /// Weighted Lloyd iterations; the first `fixed` centers stay put. A center left with no colors

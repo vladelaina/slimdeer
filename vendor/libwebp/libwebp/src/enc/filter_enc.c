@@ -112,29 +112,8 @@ static void DoFilter(const VP8EncIterator* const it, int level) {
 }
 
 //------------------------------------------------------------------------------
-// SSIM metric for one macroblock
-
-static double GetMBSSIM(const uint8_t* yuv1, const uint8_t* yuv2) {
-  int x, y;
-  double sum = 0.;
-
-  // compute SSIM in a 10 x 10 window
-  for (y = VP8_SSIM_KERNEL; y < 16 - VP8_SSIM_KERNEL; y++) {
-    for (x = VP8_SSIM_KERNEL; x < 16 - VP8_SSIM_KERNEL; x++) {
-      sum += VP8SSIMGetClipped(yuv1 + Y_OFF_ENC, BPS, yuv2 + Y_OFF_ENC, BPS,
-                               x, y, 16, 16);
-    }
-  }
-  for (x = 1; x < 7; x++) {
-    for (y = 1; y < 7; y++) {
-      sum += VP8SSIMGetClipped(yuv1 + U_OFF_ENC, BPS, yuv2 + U_OFF_ENC, BPS,
-                               x, y, 8, 8);
-      sum += VP8SSIMGetClipped(yuv1 + V_OFF_ENC, BPS, yuv2 + V_OFF_ENC, BPS,
-                               x, y, 8, 8);
-    }
-  }
-  return sum;
-}
+// Local to one filter search. See the exact integer decomposition there.
+#include "../../../glue/filter_ssim.h"
 
 #endif  // !defined(WEBP_REDUCE_SIZE)
 
@@ -160,6 +139,7 @@ void VP8InitFilter(VP8EncIterator* const it) {
 
 void VP8StoreFilterStats(VP8EncIterator* const it) {
 #if !defined(WEBP_REDUCE_SIZE)
+  FilterSSIM cache;
   int d;
   VP8Encoder* const enc = it->enc;
   const int s = it->mb->segment;
@@ -180,8 +160,9 @@ void VP8StoreFilterStats(VP8EncIterator* const it) {
   // cannot apply filter on the right and bottom macro block edges.
   if (it->mb->type == 1 && it->mb->skip) return;
 
-  // Always try filter level  zero
-  (*it->lf_stats)[s][0] += GetMBSSIM(it->yuv_in, it->yuv_out);
+  // Always try filter level zero with an empty cache.
+  cache.valid = 0;
+  (*it->lf_stats)[s][0] += GetMBSSIM(&cache, it->yuv_in, it->yuv_out);
 
   for (d = delta_min; d <= delta_max; d += step_size) {
     const int level = level0 + d;
@@ -189,7 +170,7 @@ void VP8StoreFilterStats(VP8EncIterator* const it) {
       continue;
     }
     DoFilter(it, level);
-    (*it->lf_stats)[s][level] += GetMBSSIM(it->yuv_in, it->yuv_out2);
+    (*it->lf_stats)[s][level] += GetMBSSIM(&cache, it->yuv_in, it->yuv_out2);
   }
 #else  // defined(WEBP_REDUCE_SIZE)
   (void)it;

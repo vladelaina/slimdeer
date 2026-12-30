@@ -285,3 +285,23 @@ fn batch_keeps_report_order_and_continues_after_a_decode_error() {
     assert_eq!(fs::read(dir.join("z.min.png")).unwrap(), fs::read(dir.join("last.min.png")).unwrap());
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(feature = "jpeg")]
+#[test]
+fn mixed_batch_keeps_each_format_extension_and_report_order() {
+    let dir = folder("mixed-batch", &["second.png"]);
+    let jpeg = mozjpeg::encode(&[85; 32 * 32], 32, 32, 1, &Default::default(), None, None).unwrap();
+    fs::write(dir.join("first.jpeg"), &jpeg).unwrap();
+    fs::write(dir.join("third.jpg"), &jpeg).unwrap();
+    let run = slimdeer(&dir, &["--json", "first.jpeg", "second.png", "third.jpg"]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let reports = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(reports.lines().count(), 3);
+    for (line, name) in reports.lines().zip(["first.min.jpeg", "second.min.png", "third.min.jpg"]) {
+        assert!(line.contains(name), "{line}");
+        assert!(dir.join(name).is_file());
+    }
+    assert!(is_png(&dir.join("second.min.png")));
+    assert_eq!(fs::read(dir.join("first.min.jpeg")).unwrap(), slimdeer::compress_jpeg(&jpeg, &Default::default()).unwrap().jpeg);
+    fs::remove_dir_all(dir).unwrap();
+}
