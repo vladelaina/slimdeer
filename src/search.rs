@@ -631,8 +631,8 @@ struct Search<'p> {
     reference: Option<Scorer>,
     prepared: Option<Arc<palette::Prepared>>,
     use_wu: bool,
-    /// The first WebP pass. Move a hit into evaluations only when this pass asks
-    /// for it, so selection, extra candidates and reported counts stay local.
+    /// Results from WebP's first pass or speculative Wu searches. Only move
+    /// requested keys into evaluations, keeping selection and counts local.
     previous: HashMap<(u32, Variant), Evaluation>,
     /// An animation's references, one per frame.
     frame_references: Vec<Ssimulacra2Reference>,
@@ -690,14 +690,7 @@ impl<'p> Search<'p> {
     /// Every variant's fewest colors reaching the target, smallest file first; if none reaches it,
     /// the MISS_SLACK candidates at 256 colors instead, and true.
     fn ranked(&mut self, target: f64, variants: &[Variant]) -> Result<(Vec<(u32, Variant)>, bool), BoxError> {
-        let mut found = Vec::new();
-        let mut guess = None;
-        for &variant in variants {
-            if let Some(colors) = self.min_colors(target, variant, guess)? {
-                found.push((colors, variant));
-                guess = Some(colors);
-            }
-        }
+        let found = self.search_variants(target, variants)?;
         if found.is_empty() {
             self.at_top(variants, target)
         } else {
@@ -1062,6 +1055,11 @@ impl<'p> Search<'p> {
         if self.evaluate(HIGH, variant)? < target {
             return Ok(None);
         }
+        self.below_high(target, variant, guess).map(Some)
+    }
+
+    /// Search a variant whose HIGH score is already known to reach the target.
+    fn below_high(&mut self, target: f64, variant: Variant, guess: Option<u32>) -> Result<u32, BoxError> {
         let (mut lo, mut hi) = (LOW, HIGH); // hi reaches the target, lo is a lower bound
         if let Some(g) = guess {
             let spread = (g / 4).max(2);
@@ -1083,7 +1081,7 @@ impl<'p> Search<'p> {
                 lo = mid;
             }
         }
-        Ok(Some(hi))
+        Ok(hi)
     }
 }
 

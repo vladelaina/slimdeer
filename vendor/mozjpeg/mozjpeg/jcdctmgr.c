@@ -950,9 +950,7 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
   float cost_all_zeros;
   float best_cost_skip;
   float cost;
-  int zero_run;
-  int run_bits;
-  int rate;
+  unsigned char ac_bits[16][16];
   float *accumulated_dc_cost[DC_TRELLIS_MAX_CANDIDATES];
   int *dc_cost_backtrack[DC_TRELLIS_MAX_CANDIDATES];
   JCOEF *dc_candidate[DC_TRELLIS_MAX_CANDIDATES];
@@ -968,6 +966,16 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
     Ss = 1;
   if (Se < Ss)
     return;
+
+  /* Huffman length plus amplitude bits, indexed by run and size.
+   * A missing symbol must remain unencodable, even with amplitude bits. */
+  for (i = 0; i < 16; ++i) {
+    for (j = 1; j < 16; ++j) {
+      int length = actbl->ehufsi[16 * i + j];
+      ac_bits[i][j] = length ? length + j : 0;
+    }
+  }
+
   if (cinfo->master->trellis_eob_opt) {
     accumulated_zero_block_cost = (float *)malloc((num_blocks + 1) * sizeof(float));
     accumulated_block_cost = (float *)malloc((num_blocks + 1) * sizeof(float));
@@ -1018,7 +1026,7 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
                                 cinfo->master->lambda_log_scale1 - 12.0) * lambda_base;
   norm_offset = scaled ? pow(2.0, cinfo->master->lambda_log_scale2) : 0.0;
   for (bi = 0; bi < num_blocks; bi++) {
-    int active[DCTSIZE2], num_active = 1, pred;
+    int active[DCTSIZE2], num_active = 1, first_active = 0, pred;
 
     norm = 0.0;
     for (i = 1; i < DCTSIZE2; i++) {
@@ -1040,6 +1048,16 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
       int q = 8 * qtbl->quantval[0];
       int qval;
       float dc_candidate_dist;
+      JCOEF prev_dc[DC_TRELLIS_MAX_CANDIDATES];
+      float prev_cost[DC_TRELLIS_MAX_CANDIDATES];
+
+      /* Each candidate reads the same column of the previous block. */
+      if (bi > 0) {
+        for (l = 0; l < dc_trellis_candidates; l++) {
+          prev_dc[l] = dc_candidate[l][bi-1];
+          prev_cost[l] = accumulated_dc_cost[l][bi-1];
+        }
+      }
 
       qval = (x + q/2) / q; /* quantized value (round nearest) */
       for (k = 0; k < dc_trellis_candidates; k++) {
@@ -1084,17 +1102,19 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
           accumulated_dc_cost[k][0] = cost;
           dc_cost_backtrack[k][0] = -1;
         } else {
+          float min_cost = 0.0f;
+          int predecessor = 0;
           for (l = 0; l < dc_trellis_candidates; l++) {
-            dc_delta = dc_candidate[k][bi] - dc_candidate[l][bi-1];
-
-            /* Derive number of suffix bits */
+            dc_delta = dc_candidate[k][bi] - prev_dc[l];
             bits = jpeg_nbits_table[abs(dc_delta)];
-            cost = bits + dctbl->ehufsi[bits] + dc_candidate_dist + accumulated_dc_cost[l][bi-1];
-            if (l == 0 || cost < accumulated_dc_cost[k][bi]) {
-              accumulated_dc_cost[k][bi] = cost;
-              dc_cost_backtrack[k][bi] = l;
+            cost = bits + dctbl->ehufsi[bits] + dc_candidate_dist + prev_cost[l];
+            if (l == 0 || cost < min_cost) {
+              min_cost = cost;
+              predecessor = l;
             }
           }
+          accumulated_dc_cost[k][bi] = min_cost;
+          dc_cost_backtrack[k][bi] = predecessor;
         }
       }
     }
@@ -1109,21 +1129,22 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
       int x = abs(src[bi][z]);
       int q = 8 * qtbl->quantval[z];
       int candidate[16];
-      int candidate_bits[16];
+      int chosen = -1, predecessor = 0;
+      float min_cost = 1e38f;
       float candidate_dist[16];
       int num_candidates;
       int qval;
       
       accumulated_zero_dist[i] = x * x * lambda * lambda_tbl[z] + accumulated_zero_dist[i-1];
       
-      qval = (x + q/2) / q; /* quantized value (round nearest) */
-
-      if (qval == 0) {
+      /* q is a multiple of eight. Skip the division for rounded zeros. */
+      if (x < q/2) {
         coef_blocks[bi][z] = 0;
         accumulated_cost[i] = 1e38; /* Shouldn't be needed */
         continue;
       }
 
+      qval = (x + q/2) / q;
       if (qval >= (1<<MAX_COEF_BITS))
         qval = (1<<MAX_COEF_BITS)-1;
       
@@ -1132,37 +1153,43 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
         int delta;
         candidate[k] = (k < num_candidates - 1) ? (2 << k) - 1 : qval;
         delta = candidate[k] * q - x;
-        candidate_bits[k] = k+1;
         candidate_dist[k] = delta * delta * lambda * lambda_tbl[z];
       }
       
-      accumulated_cost[i] = 1e38;
-      
-      for (pred = 0; pred < num_active; ++pred) {
+      /* Without a ZRL code, a run of 16 zeros is unreachable here
+       * and at every later position. Preserve scan order on ties. */
+      if (actbl->ehufsi[0xf0] == 0) {
+        while (first_active < num_active && i - 1 - active[first_active] >= 16)
+          ++first_active;
+      }
+      for (pred = first_active; pred < num_active; ++pred) {
+        int zero_run, run_bits;
+        float prefix_cost;
         j = active[pred];
-        
         zero_run = i - 1 - j;
-        if ((zero_run >> 4) && actbl->ehufsi[0xf0] == 0)
-          continue;
-        
         run_bits = (zero_run >> 4) * actbl->ehufsi[0xf0];
         zero_run &= 15;
+        prefix_cost = accumulated_zero_dist[i-1] - accumulated_zero_dist[j]
+                      + accumulated_cost[j];
 
         for (k = 0; k < num_candidates; k++) {
-          int coef_bits = actbl->ehufsi[16 * zero_run + candidate_bits[k]];
-          if (coef_bits == 0)
+          int bits = ac_bits[zero_run][k + 1];
+          if (bits == 0)
             continue;
-          
-          rate = coef_bits + candidate_bits[k] + run_bits;
-          cost = rate + candidate_dist[k];
-          cost += accumulated_zero_dist[i-1] - accumulated_zero_dist[j] + accumulated_cost[j];
-          
-          if (cost < accumulated_cost[i]) {
-            coef_blocks[bi][z] = (candidate[k] ^ sign) - sign;
-            accumulated_cost[i] = cost;
-            run_start[i] = j;
+
+          cost = bits + run_bits + candidate_dist[k];
+          cost += prefix_cost;
+          if (cost < min_cost) {
+            min_cost = cost;
+            chosen = k;
+            predecessor = j;
           }
         }
+      }
+      accumulated_cost[i] = min_cost;
+      if (chosen >= 0) {
+        coef_blocks[bi][z] = (candidate[chosen] ^ sign) - sign;
+        run_start[i] = predecessor;
       }
       if (coef_blocks[bi][z] != 0)
         active[num_active++] = i;
@@ -1173,23 +1200,21 @@ quantize_trellis(j_compress_ptr cinfo, c_derived_tbl *dctbl, c_derived_tbl *actb
     cost_all_zeros = accumulated_zero_dist[Se];
     best_cost_skip = cost_all_zeros;
     
-    for (i = Ss; i <= Se; i++) {
-      int z = jpeg_natural_order[i];
-      if (coef_blocks[bi][z] != 0) {
-        float cost = accumulated_cost[i] + accumulated_zero_dist[Se] - accumulated_zero_dist[i];
-        float cost_wo_eob = cost;
-        
-        if (i < Se)
-          cost += actbl->ehufsi[0];
-        
-        if (cost < best_cost) {
-          best_cost = cost;
-          last_coeff_idx = i;
-          best_cost_skip = cost_wo_eob;
-        }
+    for (pred = 1; pred < num_active; pred++) {
+      float cost_wo_eob;
+      i = active[pred];
+      cost = accumulated_cost[i] + accumulated_zero_dist[Se] - accumulated_zero_dist[i];
+      cost_wo_eob = cost;
+      if (i < Se)
+        cost += actbl->ehufsi[0];
+
+      if (cost < best_cost) {
+        best_cost = cost;
+        last_coeff_idx = i;
+        best_cost_skip = cost_wo_eob;
       }
     }
-    
+
     has_eob = (last_coeff_idx < Se) + (last_coeff_idx == Ss-1);
     
     /* Zero out coefficients that are part of runs */

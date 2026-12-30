@@ -8,6 +8,14 @@ use std::sync::Once;
 
 mod workers;
 
+// Called during libaom's one-time table setup. Rust's AVX2 detection also
+// checks that the OS saves the extended registers across context switches.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+extern "C" fn slimdeer_aom_has_avx2() -> c_int {
+    (is_x86_feature_detected!("avx2") && is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3")) as c_int
+}
+
 // the C library functions libaom calls, the same on every target
 use slimdeer_clib as _;
 

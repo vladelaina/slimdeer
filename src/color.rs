@@ -15,6 +15,8 @@
 
 use crate::RGBA;
 
+mod radii;
+
 pub const DIM: usize = 6;
 pub type Color = [f32; DIM];
 
@@ -168,7 +170,7 @@ impl Nearest {
             position[i as usize] = p;
         }
         let opaque = colors.iter().all(|c| c[..3] == c[3..]);
-        let alone = if opaque { Self::radii::<true>(&colors) } else { Self::radii::<false>(&colors) };
+        let alone = if opaque { radii::compute::<true>(&colors) } else { radii::compute::<false>(&colors) };
         let keys: Vec<_> = colors.iter().map(key).collect();
         let mut pos = 0;
         let buckets = (Self::LOW..=Self::HIGH)
@@ -180,29 +182,6 @@ impl Nearest {
             })
             .collect();
         Nearest { keys, colors, order, position, alone, buckets, opaque }
-    }
-
-    fn radii<const OPAQUE: bool>(colors: &[Color]) -> Vec<f32> {
-        let mut gaps = vec![f64::MAX; colors.len()];
-        // Each unordered pair contributes to both nearest-neighbour radii.
-        // Opaque colors repeat three squares. Keep all six additions in order.
-        for p in 0..colors.len() {
-            let mut nearest = gaps[p];
-            for q in p + 1..colors.len() {
-                let square = |k: usize| (colors[p][k] as f64 - colors[q][k] as f64).powi(2);
-                let d = if OPAQUE {
-                    let [x, y, z] = [0, 1, 2].map(square);
-                    x + y + z + x + y + z
-                } else {
-                    (0..DIM).map(square).sum()
-                };
-                nearest = nearest.min(d);
-                gaps[q] = gaps[q].min(d);
-            }
-            gaps[p] = nearest;
-        }
-        // Half the gap, squared in distance's units, with a margin for rounding.
-        gaps.into_iter().map(|g| if g == f64::MAX { 0.0 } else { (g / 8.0 * (1.0 - 1e-3)) as f32 }).collect()
     }
 
     const LOW: i32 = -128;
@@ -229,6 +208,12 @@ impl Nearest {
         } else {
             self.search::<false>(c, hint)
         }
+    }
+
+    /// Both the palette and the query have already been checked by the caller.
+    pub(crate) fn find_opaque(&self, c: &Color, hint: Option<u8>) -> (u8, f32) {
+        debug_assert!(self.opaque && c[..3] == c[3..]);
+        self.search::<true>(c, hint)
     }
 
     fn search<const OPAQUE: bool>(&self, c: &Color, hint: Option<u8>) -> (u8, f32) {

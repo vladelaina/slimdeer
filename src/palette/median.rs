@@ -1,7 +1,8 @@
 //! Weighted median cut and bounded parallel preparation of disjoint boxes.
 use super::{cuts::Cuts, par, Color, Entry, DIM, MAX_ENTRIES};
 
-const PREPARE_DEPTH: u32 = 7;
+const PREPARE_DEPTH: u32 = 10;
+const MIN_PREPARE_ENTRIES: usize = 640;
 const PARALLEL_STATS: usize = 8_000;
 
 /// Weighted mean and squared error of a set of entries.
@@ -100,7 +101,7 @@ impl Node {
     // Sort private copies. Unselected children must leave the parent
     // untouched because the next phase observes exact entry order.
     fn prepare(entries: &[Entry], mean: Color, first: usize, depth: u32) -> Option<Box<Self>> {
-        if entries.len() < 1_400 {
+        if entries.len() < MIN_PREPARE_ENTRIES {
             return None;
         }
         let mut sorted = entries.to_vec();
@@ -121,6 +122,8 @@ fn split_box(part: &mut [Entry], mean: &Color, first: usize) -> Option<Split> {
     // Keep the sort and its handling of ties identical. The opaque cases
     // use a constant offset for the selected Oklab component.
     match ch {
+        // For positive-sign floats the bit pattern has exactly total_cmp order.
+        3 if first == 3 && part.iter().all(|e| e.0[3].is_sign_positive()) => part.sort_unstable_by(|a, b| a.0[3].to_bits().cmp(&b.0[3].to_bits())),
         3 => part.sort_unstable_by(|a, b| a.0[3].total_cmp(&b.0[3])),
         4 => part.sort_unstable_by(|a, b| a.0[4].total_cmp(&b.0[4])),
         5 => part.sort_unstable_by(|a, b| a.0[5].total_cmp(&b.0[5])),

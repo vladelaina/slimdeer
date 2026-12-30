@@ -5,20 +5,32 @@
 //! libaom's NEON code (arm64/config, as libaom's CMake generates it for AOM_TARGET_CPU=arm64 with
 //! CONFIG_EXCLUDE_SIMD_MISMATCH and slimdeer.patch, which leave out the SIMD whose results differ from
 //! the C's); wasm32 the NEON functions that matter, on its SIMD128 through SIMDe (wasm/config, simde/);
-//! every other target plain C (generic/config, for AOM_TARGET_CPU=generic). The command line and the
-//! browser build then write the same bytes.
+//! x86-64 selects integer kernels at runtime (x86_64/). All other targets use generic/config.
 
 use std::{env, fs, path::PathBuf};
 
-/// The C files under `dir`: (plain C, 64-bit ARM's).
-fn sources(dir: &PathBuf, files: &mut (Vec<PathBuf>, Vec<PathBuf>)) {
+mod x86_64;
+
+#[derive(Default)]
+struct Sources {
+    portable: Vec<PathBuf>,
+    arm: Vec<PathBuf>,
+    x86: Vec<PathBuf>,
+}
+
+fn sources(dir: &PathBuf, files: &mut Sources) {
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
             sources(&path, files);
         } else if path.extension().is_some_and(|e| e == "c") {
-            let arm = path.parent().unwrap().ends_with("arm") || path.ends_with("aom_ports/aarch64_cpudetect.c");
-            if arm { &mut files.1 } else { &mut files.0 }.push(path);
+            if dir.ends_with("arm") || path.ends_with("aom_ports/aarch64_cpudetect.c") {
+                files.arm.push(path);
+            } else if dir.ends_with("x86") {
+                files.x86.push(path);
+            } else {
+                files.portable.push(path);
+            }
         }
     }
 }
@@ -35,8 +47,12 @@ fn main() {
     } else {
         "generic"
     });
-    let clib = PathBuf::from(env::var("DEP_SLIMDEER_CLIB_INCLUDE").unwrap());
+    let x86 = arch == "x86_64";
     let mut build = cc::Build::new();
+    if x86 {
+        build.include(x86_64::config(&config));
+    }
+    let clib = PathBuf::from(env::var("DEP_SLIMDEER_CLIB_INCLUDE").unwrap());
     build
         .include(&aom)
         .include(&config)
@@ -61,9 +77,20 @@ fn main() {
     }
     // every C file here is one libaom's CMake compiles into its library (with the configuration
     // above), and none is included by another
-    let mut found = (Vec::new(), Vec::new());
+    let mut found = Sources::default();
     sources(&aom, &mut found);
-    let (mut files, arm_files) = found;
+    let Sources { portable: mut files, arm: arm_files, x86: mut intel } = found;
+    if x86 {
+        // Restrict AVX2 to the dispatched objects. Keep one archive, since
+        // SIMD functions and their C fallbacks call each other.
+        intel.sort();
+        let mut simd = build.clone();
+        simd.define("SLIMDEER_AOM_SIMD", None);
+        if !simd.get_compiler().is_like_msvc() {
+            simd.flag("-mavx2");
+        }
+        build.objects(simd.files(intel).compile_intermediates());
+    }
     // ARMv8's CRC32 instructions (libaom's hash for screen content), which CMake builds with
     // -march=armv8-a+crc and SIMDe doesn't have
     let (crc, neon): (Vec<PathBuf>, Vec<PathBuf>) = arm_files.into_iter().partition(|f| f.ends_with("hash_arm_crc32.c"));
@@ -88,6 +115,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=libaom");
     println!("cargo:rerun-if-changed=generic");
+    println!("cargo:rerun-if-changed=x86_64");
     println!("cargo:rerun-if-changed=arm64");
     println!("cargo:rerun-if-changed=wasm");
     println!("cargo:rerun-if-changed=simde");

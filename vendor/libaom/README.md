@@ -14,8 +14,12 @@ scores that (experiments/avif/FINDINGS.md, rounds 5 to 9).
   `experiments/avif/libaom/slimdeer.patch` applied: the C files libaom's CMake compiles into the
   encoder library for the configurations below, the headers they include, the two third-party
   libraries among them (`third_party/fastfeat`, BSD-3-Clause, and `third_party/vector`, MIT, with
-  their licenses), and AUTHORS, LICENSE and PATENTS. Left out: the decoder, the x86 and other SIMD
-  code, the tools, tests and examples, and the build files.
+  their licenses), and AUTHORS, LICENSE and PATENTS. The decoder, unused SIMD backends, tools,
+  tests, examples and build files are omitted.
+- `x86_64/kernels.txt` lists the integer kernels selected for this encoder. `x86_64/mod.rs` derives
+  the runtime dispatch headers from the generic prototypes at build time. The x86 files are from
+  the same tarball. `aom_dsp/x86/highbd_variance_avx2.c` ends after `aom_highbd_10_mse16x16_avx2`
+  to omit subpixel kernels that depend on external assembly.
 - `generic/config/`, `arm64/config/` and `wasm/config/`: the headers libaom's CMake generates
   (`aom_config.h`, the run-time CPU dispatch headers `aom_dsp_rtcd.h`, `av1_rtcd.h` and
   `aom_scale_rtcd.h`, and `aom_version.h`), for `-DAOM_TARGET_CPU=generic` and for `-DAOM_TARGET_CPU=arm64
@@ -52,7 +56,9 @@ The same bytes on every target:
    `CONFIG_EXCLUDE_SIMD_MISMATCH` (which leaves out the floating-point neural networks' SIMD) and
    slimdeer.patch, which leaves out `aom_hadamard_16x16`'s and `av1_quantize_fp`'s: from speed 8,
    all-intra calls these 8-bit functions on 10-bit coefficients, and their SIMD truncates where the
-   C doesn't (a libaom bug). Every other target runs the plain C code. On wasm32 only the NEON
+   C doesn't (a libaom bug). On x86-64, `av1_initialize_enc` selects the listed functions only
+   when Rust detects AVX2, SSE4.1 and SSSE3 at runtime. Only the x86 objects are compiled with
+   those intrinsics. Unlisted functions and other CPUs use C. On wasm32 only the NEON
    functions that matter are kept, and the files that matter built at -O2, the rest at -Os, so the
    module is about as big as plain C's (1.8 MB gzipped with the rest of slimdeer, 0.09 MB more).
    The compiler matters there: Amazon Linux's clang 15 builds SIMDe's NEON into code that writes

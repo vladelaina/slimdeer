@@ -69,14 +69,18 @@ impl Quantizer {
 fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: usize, previous: Option<&[u8]>) -> Vec<u8> {
     let mut assigned = previous.map_or_else(|| vec![0; entries.len()], |a| a.to_vec());
     let mut picks: Vec<u8> = vec![0; entries.len()];
+    // Means of opaque entries and replacements drawn from them stay opaque.
+    let opaque = entries.iter().all(|(c, _)| c[..3] == c[3..]) && centers.iter().all(|c| c[..3] == c[3..]);
     for it in 0..iterations {
         let nearest = Nearest::new(centers);
         // The nearest centers, in slices much finer than par::CHUNK: an image's colors are often
         // only one or two chunks, which left most threads idle. The sums below still add up in
         // CHUNK-sized parts and color order, so the centers come out the same.
         par::fill(&mut picks, PICK_SLICE, |offset, slice| {
-            for (e, pick) in slice.iter_mut().enumerate() {
-                *pick = nearest.find(&entries[offset + e].0, (it > 0 || previous.is_some()).then_some(assigned[offset + e])).0;
+            let use_hint = it > 0 || previous.is_some();
+            for (((c, _), pick), &last) in entries[offset..].iter().zip(slice).zip(&assigned[offset..]) {
+                let hint = use_hint.then_some(last);
+                *pick = if opaque { nearest.find_opaque(c, hint) } else { nearest.find(c, hint) }.0;
             }
         });
         let parts = par::chunked(entries, |offset, chunk| {

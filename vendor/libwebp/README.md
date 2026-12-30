@@ -10,16 +10,18 @@ same bytes for the same input, as slimdeer's PNG output does.
 - `libwebp/`: from the libwebp v1.6.0 release (github.com/webmproject/libwebp, tag v1.6.0; the
   tarball's SHA-256 is 93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136):
   `src/dec`, `src/dsp`, `src/enc`, `src/utils`, the public headers slimdeer's code includes from
-  `src/webp`, `sharpyuv`, and AUTHORS, COPYING and PATENTS. Left out: the SIMD files (`*_sse2.c`,
-  `*_sse41.c`, `*_avx2.c`, `*_neon.c`, `*_msa.c`, `*_mips*.c`, never built here), mux, demux, the
-  tools and the build files. Added: an empty `src/webp/config.h` (below).
+  `src/webp`, `sharpyuv`, and AUTHORS, COPYING and PATENTS. The x86 sources cover SSE2 and SSE4.1
+  for lossy encoding, reconstruction, upsampling and color conversion. Other SIMD backends,
+  mux, demux, tools and build files are omitted. The local `src/webp/config.h` documents the
+  per-file build configuration.
 - The local change in `src/enc/filter_enc.c` uses `glue/filter_ssim.h` for
   filter selection. It factors the 7×7 integer kernel into two passes and
   reuses identical planes within a macroblock. It keeps the reference SSIM
   calculation and the original order of floating-point additions.
 - On x86-64, Rust checks AVX2 support at runtime. When available,
-  `glue/filter_ssim_avx2.h` computes the same five integer moments for
-  eight windows at once. The chroma windows retain their clipped weights.
+  `glue/filter_ssim_avx2.h` forms the five integer moments once per pixel,
+  accumulates vertically then horizontally and calculates four SSIM ratios
+  at a time. The chroma windows retain their clipped weights.
   Other CPUs and WebAssembly use the scalar filter.
 - `glue/slimdeer_webp.c`: entry points with plain arguments (encode, decode, free, and a source
   picture converted to YUV once), so the Rust side declares none of libwebp's structs.
@@ -35,9 +37,9 @@ The C library functions libwebp calls (below) are `vendor/clib`'s, which `vendor
 
 The same way on every target, for the same output everywhere:
 
-1. **Scalar libwebp kernels.** `HAVE_CONFIG_H` is defined and `config.h` leaves upstream SIMD
-   and threading disabled. The local filter optimization is selected separately and requires
-   no change to the minimum CPU features of the binary.
+1. **Runtime dispatch on x86-64.** The selected lossy DSP files and SharpYUV use libwebp's
+   `VP8GetCPUInfo` checks. The SSE4.1 kernels are compiled separately. Lossless and alpha
+   functions retain their C paths. The filter has its own AVX2 check. Threading stays disabled.
 2. **No fused multiply-add.** `-ffp-contract=off`: clang fuses `a * b + c` on targets with FMA, such
    as arm64, and a fused result can differ in the last bit.
 3. **One libm and one qsort.** `vendor/clib/include/slimdeer_clib.h`, included ahead of every file,

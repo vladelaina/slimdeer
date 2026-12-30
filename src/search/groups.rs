@@ -118,6 +118,58 @@ impl Search<'_> {
         Ok(())
     }
 
+    /// Each variant takes its starting guess from the last successful one.
+    fn search_in_order(&mut self, target: f64, variants: &[Variant]) -> Result<Vec<Key>, BoxError> {
+        let mut found = Vec::new();
+        for &variant in variants {
+            let guess = found.last().map(|&(colors, _)| colors);
+            if let Some(colors) = self.min_colors(target, variant, guess)? {
+                found.push((colors, variant));
+            }
+        }
+        Ok(found)
+    }
+
+    pub(super) fn search_variants(&mut self, target: f64, variants: &[Variant]) -> Result<Vec<Key>, BoxError> {
+        let reaches = |variant| self.evaluations.get(&(HIGH, variant)).and_then(|e| e.score).is_some_and(|score| score >= target);
+        let [_, _, smoothed, wu] = DEFAULT_VARIANTS;
+        if !self.opaque
+            || self.timing.is_some()
+            || self.pixels.len() > crate::PREVIEW_PIXELS
+            || variants != DEFAULT_VARIANTS
+            || self.prepared.is_none()
+            || self.reference.is_none()
+            || !reaches(smoothed)
+            || !reaches(wu)
+            || !par::can_overlap()
+        {
+            return self.search_in_order(target, variants);
+        }
+
+        // Wu has its own palette. Start with HIGH while the other variants
+        // refine their shared guesses. Only the ordinary search below gets
+        // to decide which candidates count, in the original order.
+        let mut ahead = Search::empty(self.pixels, self.w, self.h, None, self.clock, self.use_wu);
+        ahead.prepared = self.prepared.clone();
+        ahead.reference = self.reference.clone();
+        let (found, ready) =
+            par::join(|| self.search_in_order(target, &variants[..3]).map_err(|e| e.to_string()), || ahead.below_high(target, wu, Some(HIGH)).is_ok());
+        let mut found = found?;
+        self.profile = self.profile.plus(ahead.profile);
+        if ready {
+            for (key, candidate) in ahead.evaluations {
+                if !self.evaluations.contains_key(&key) {
+                    self.previous.entry(key).or_insert(candidate);
+                }
+            }
+        }
+        let guess = found.last().map(|&(colors, _)| colors);
+        if let Some(colors) = self.min_colors(target, wu, guess)? {
+            found.push((colors, wu));
+        }
+        Ok(found)
+    }
+
     pub(super) fn sorted_roughly(&mut self, mut keys: Vec<Key>) -> Result<Vec<Key>, BoxError> {
         let parallel = cfg!(feature = "parallel")
             && self.timing.is_none()
@@ -152,5 +204,36 @@ impl Search<'_> {
         }
         self.profile.encode += self.tick() - start;
         Ok(keys)
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod tests {
+    use super::*;
+    use crate::RGBA;
+
+    #[test]
+    fn wu_lookahead_preserves_order_scores_and_files() {
+        let (w, h) = (81, 63);
+        let pixels: Vec<_> = (0..w * h).map(|i| RGBA::new((i % w * 3) as u8, (i / w * 4) as u8, (i * 31) as u8, 255)).collect();
+        let mut serial = Search::empty(&pixels, w, h, None, None, true);
+        let mut parallel = Search::empty(&pixels, w, h, None, None, true);
+        for search in [&mut serial, &mut parallel] {
+            search.initial_candidates(&DEFAULT_VARIANTS).unwrap();
+        }
+        let target = DEFAULT_VARIANTS.iter().map(|&v| serial.evaluations[&(HIGH, v)].score.unwrap()).fold(100., f64::min) - 2.;
+        let expected = serial.search_in_order(target, &DEFAULT_VARIANTS).unwrap();
+        let actual = parallel.search_variants(target, &DEFAULT_VARIANTS).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(serial.evaluations.len(), parallel.evaluations.len());
+        for (key, e) in &serial.evaluations {
+            let other = &parallel.evaluations[key];
+            assert_eq!(e.score.map(f64::to_bits), other.score.map(f64::to_bits));
+            assert_eq!(e.palette, other.palette);
+            assert_eq!(e.indices, other.indices);
+        }
+        for key in expected {
+            assert_eq!(serial.encoded(key), parallel.encoded(key));
+        }
     }
 }

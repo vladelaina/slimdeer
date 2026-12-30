@@ -91,11 +91,13 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
 }
 
 fn diffuse<const N: usize>(pixels: &[RGBA], w: usize, pal: &[Color], nearest: &Nearest, maps: &Prepared, dither: f32, out: &mut [u8]) {
-    let Prepared { src, contrast, smooth, dithered, ids } = maps;
+    let Prepared { src, contrast, smooth, dithered, bands } = maps;
+    let find = |c: &Color, hint| if N == 3 { nearest.find_opaque(c, hint) } else { nearest.find(c, hint) };
     let top = 255.0;
     par::fill(out, BAND * w, |offset, band| {
         let y0 = offset / w;
-        let mut table = if ids.is_empty() { Vec::new() } else { vec![(256u16, 0f32); band.len()] };
+        let (ids, colors) = bands.get(y0 / BAND).map_or((&[][..], 0), |b| (b.ids.as_slice(), b.colors));
+        let mut table = vec![(256u16, 0f32); colors];
         let capacity = if table.is_empty() && dither == 0. { band.len().min(par::CHUNK) } else { 0 };
         let mut exact = HashMap::with_capacity(capacity);
         let mut err = vec![[0f32; N]; (w + 2) * 2];
@@ -109,17 +111,17 @@ fn diffuse<const N: usize>(pixels: &[RGBA], w: usize, pal: &[Color], nearest: &N
                 let k = y * w + x;
                 let c = src[k];
                 if N == DIM && !dithered[k] {
-                    band[k - offset] = nearest.find(&c, hint).0;
+                    band[k - offset] = find(&c, hint).0;
                     continue;
                 }
                 let e = err[cur + x + 1];
                 let (want, (j, d)) = if e == [0.0; N] {
                     let hit = if table.is_empty() {
-                        *exact.entry(pixels[k]).or_insert_with(|| nearest.find(&c, hint))
+                        *exact.entry(pixels[k]).or_insert_with(|| find(&c, hint))
                     } else {
-                        let entry = &mut table[ids[k] as usize];
+                        let entry = &mut table[ids[k - offset] as usize];
                         if entry.0 == 256 {
-                            let (i, d) = nearest.find(&c, hint);
+                            let (i, d) = find(&c, hint);
                             *entry = (i as u16, d);
                         }
                         (entry.0 as u8, entry.1)
@@ -129,7 +131,7 @@ fn diffuse<const N: usize>(pixels: &[RGBA], w: usize, pal: &[Color], nearest: &N
                     let mut want: Color = std::array::from_fn(|ch| c[ch] + e[ch % N].clamp(-MAX_ERROR, MAX_ERROR));
                     want[0] = want[0].clamp(0.0, top);
                     want[3] = want[3].clamp(0.0, top);
-                    (want, nearest.find(&want, hint))
+                    (want, find(&want, hint))
                 };
                 hint = Some(j);
                 band[k - offset] = j;

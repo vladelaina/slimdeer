@@ -10,19 +10,28 @@ pub(crate) struct Prepared {
     pub(super) smooth: Vec<bool>,
     pub(super) dithered: Vec<bool>,
     // Local to each band. The first lookup still uses the actual dither hint.
+    pub(super) bands: Vec<Band>,
+}
+
+pub(super) struct Band {
     pub(super) ids: Vec<u32>,
+    pub(super) colors: usize,
 }
 
 impl Prepared {
     pub fn new(pixels: &[RGBA], w: usize, h: usize) -> Self {
         let mut maps = Self::prepare(pixels, w, h, true);
-        maps.ids = vec![0; pixels.len()];
-        par::fill(&mut maps.ids, BAND * w, |start, part| {
+        let bands: Vec<_> = pixels.chunks(BAND * w).collect();
+        maps.bands = par::map(&bands, |part| {
             let mut lookup = HashMap::with_capacity(part.len().min(par::CHUNK));
-            for (id, p) in part.iter_mut().zip(&pixels[start..]) {
-                let next = lookup.len() as u32;
-                *id = *lookup.entry(*p).or_insert(next);
-            }
+            let ids = part
+                .iter()
+                .map(|p| {
+                    let next = lookup.len() as u32;
+                    *lookup.entry(*p).or_insert(next)
+                })
+                .collect();
+            Band { ids, colors: lookup.len() }
         });
         maps
     }
@@ -40,7 +49,7 @@ impl Prepared {
         let contrast = contrast_map(&src, w);
         let smooth = smooth_map(&contrast, w, h);
         let dithered = if may_dither || smooth.contains(&true) { ditherable(pixels, w, h) } else { Vec::new() };
-        Self { src, contrast, smooth, dithered, ids: Vec::new() }
+        Self { src, contrast, smooth, dithered, bands: Vec::new() }
     }
 }
 

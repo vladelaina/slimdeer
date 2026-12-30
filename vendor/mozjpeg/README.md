@@ -17,9 +17,11 @@ the browser build can't make.
   and README.ijg. Left out: the decoder, the SIMD code, arithmetic coding, the TurboJPEG API, the
   tools (cjpeg and the rest) and the build files.
 - In `mozjpeg/jcdctmgr.c`, the Huffman trellis computes invariant powers once
-  per call, looks up DC difference lengths in the existing bit-count table,
-  and visits only the start and nonzero AC predecessors. It retains scan
-  order on ties and rounds the block multiplier to float at the same point.
+  per call and precomputes AC symbol costs. Each block reuses the previous
+  DC candidates and costs. AC search skips rounded zeros and unreachable
+  runs, reuses prefix costs and visits active positions in scan order. Both
+  searches write the winning path once and preserve the original rounding
+  and tie order.
 - `config/`: `jconfig.h`, `jconfigint.h` and `jversion.h` as mozjpeg's CMake build generates them,
   fixed for every target: 8-bit samples, the in-memory destination, no arithmetic coding, no SIMD.
 - `glue/slimdeer_jpeg.c`: one entry point with plain arguments (pixels, quality, base table, 4:2:0

@@ -17,6 +17,7 @@
 //!   ln(megapixels) as closely as anything tried (a reference file's score, the input's bit rate),
 //!   at most AUTO_CAP.
 
+use rgb::ComponentBytes;
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
@@ -75,22 +76,37 @@ pub(crate) fn dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
 
 pub fn decode(bytes: &[u8]) -> Result<Photo, Error> {
     let decoder = header(bytes)?;
-    let gray = match decoder.input_colorspace() {
-        Some(ColorSpace::Luma) => true,
-        Some(ColorSpace::YCbCr | ColorSpace::RGB) => false,
+    let output = match decoder.input_colorspace() {
+        Some(ColorSpace::Luma) => ColorSpace::Luma,
+        Some(ColorSpace::YCbCr) => ColorSpace::RGBA,
+        Some(ColorSpace::RGB) => ColorSpace::RGB,
         Some(ColorSpace::CMYK | ColorSpace::YCCK) => return Err("CMYK JPEGs aren't supported".into()),
         other => return Err(format!("JPEGs in {other:?} aren't supported").into()),
     };
+    let gray = output == ColorSpace::Luma;
     let icc = decoder.icc_profile();
     let orientation = decoder.exif().and_then(|exif| exif_orientation(exif)).unwrap_or(1);
-    let options = decoder.options().jpeg_set_out_colorspace(if gray { ColorSpace::Luma } else { ColorSpace::RGB });
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
-    let samples = decoder.decode().map_err(unreadable)?;
     let (width, height) = decoder.dimensions().ok_or("not a JPEG slimdeer can read")?;
-    let pixels = if gray {
-        samples.iter().map(|&g| RGBA::new(g, g, g, 255)).collect()
+    let options = decoder.options().jpeg_set_out_colorspace(output);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let pixels = if output == ColorSpace::RGBA {
+        // zune can write the YCbCr conversion straight into the scoring buffer.
+        let count = width.checked_mul(height).filter(|&n| n <= isize::MAX as usize / 4).ok_or("JPEG dimensions too large")?;
+        let mut pixels = vec![RGBA::new(0, 0, 0, 0); count];
+        decoder.decode_into(pixels.as_bytes_mut()).map_err(unreadable)?;
+        // zune may leave unwritten pixels or fill missing rows with 128
+        // in every channel. The RGB path always supplied opaque alpha.
+        for p in &mut pixels {
+            p.a = 255;
+        }
+        pixels
     } else {
-        samples.as_chunks::<3>().0.iter().map(|p| RGBA::new(p[0], p[1], p[2], 255)).collect()
+        let samples = decoder.decode().map_err(unreadable)?;
+        if gray {
+            samples.iter().map(|&g| RGBA::new(g, g, g, 255)).collect()
+        } else {
+            samples.as_chunks::<3>().0.iter().map(|p| RGBA::new(p[0], p[1], p[2], 255)).collect()
+        }
     };
     Ok(Photo { pixels, width, height, gray, icc, orientation })
 }
@@ -242,6 +258,41 @@ pub(crate) fn is_srgb(icc: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_ycbcr_matches_expanded_rgb() {
+        for (w, h) in [(1, 1), (17, 15), (32, 33)] {
+            let rgb: Vec<_> = (0..w * h * 3).map(|i| (i * 51 + i / 8) as u8).collect();
+            for full_chroma in [false, true] {
+                for progressive in [false, true] {
+                    let options = mozjpeg::Options { full_chroma, progressive, ..Default::default() };
+                    let bytes = mozjpeg::encode(&rgb, w, h, 3, &options, None, None).unwrap();
+                    let decoder = header(&bytes).unwrap();
+                    assert_eq!(decoder.input_colorspace(), Some(ColorSpace::YCbCr));
+                    let options = decoder.options().jpeg_set_out_colorspace(ColorSpace::RGB);
+                    let samples = JpegDecoder::new_with_options(ZCursor::new(&bytes), options).decode().unwrap();
+                    let expected: Vec<_> = samples.as_chunks::<3>().0.iter().map(|p| RGBA::new(p[0], p[1], p[2], 255)).collect();
+                    assert_eq!(decode(&bytes).unwrap().pixels, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_ycbcr_keeps_missing_rows_opaque() {
+        let (w, h) = (101, 97);
+        let rgb: Vec<_> = (0..w * h * 3).map(|i| (i * 73 + i / 13) as u8).collect();
+        let options = mozjpeg::Options { progressive: false, ..Default::default() };
+        let bytes = mozjpeg::encode(&rgb, w, h, 3, &options, None, None).unwrap();
+        let truncated = &bytes[..bytes.len() / 2];
+        let options = header(truncated).unwrap().options().jpeg_set_out_colorspace(ColorSpace::RGB);
+        let samples = JpegDecoder::new_with_options(ZCursor::new(truncated), options).decode().unwrap();
+        let photo = decode(truncated).unwrap();
+        assert_eq!(photo.pixels.len(), w * h);
+        for (p, rgb) in photo.pixels.iter().zip(samples.as_chunks::<3>().0) {
+            assert_eq!(*p, RGBA::new(rgb[0], rgb[1], rgb[2], 255));
+        }
+    }
 
     #[test]
     fn reads_and_writes_an_orientation() {

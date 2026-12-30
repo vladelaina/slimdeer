@@ -7,6 +7,18 @@ pub const WORKING_PIXELS: usize = 1_000_000;
 /// Items per chunk for `chunked`.
 pub const CHUNK: usize = 1 << 14;
 
+/// Speculative work can only save time when another worker can run it.
+pub fn can_overlap() -> bool {
+    #[cfg(feature = "parallel")]
+    {
+        rayon::current_num_threads() > 1
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        false
+    }
+}
+
 /// `f` over consecutive CHUNK-item chunks of `items` (with the chunk's offset), results in order.
 pub fn chunked<T: Sync, U: Send>(items: &[T], f: impl Fn(usize, &[T]) -> U + Sync + Send) -> Vec<U> {
     #[cfg(feature = "parallel")]
