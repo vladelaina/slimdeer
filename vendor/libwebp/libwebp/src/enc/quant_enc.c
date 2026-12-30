@@ -1109,6 +1109,10 @@ static int PickBestIntra4(VP8EncIterator* WEBP_RESTRICT const it,
     for (mode = 0; mode < NUM_BMODES; ++mode) {
       VP8ModeScore rd_tmp;
       int16_t tmp_levels[16];
+      const score_t header_cost = (score_t)mode_costs[mode] * lambda;
+      // All remaining terms in SetRDScore are non-negative. Ties keep
+      // the earlier mode, so either lower bound can reject this one.
+      if (best_mode >= 0 && header_cost >= rd_i4.score) continue;
 
       // Reconstruct
       rd_tmp.nz =
@@ -1116,6 +1120,10 @@ static int PickBestIntra4(VP8EncIterator* WEBP_RESTRICT const it,
 
       // Compute RD-score
       rd_tmp.D = VP8SSE4x4(src, tmp_dst);
+      if (best_mode >= 0 &&
+          header_cost + RD_DISTO_MULT * rd_tmp.D >= rd_i4.score) {
+        continue;
+      }
       rd_tmp.SD =
           tlambda ? MULT_8B(tlambda, VP8TDisto4x4(src, tmp_dst, kWeightY))
                   : 0;

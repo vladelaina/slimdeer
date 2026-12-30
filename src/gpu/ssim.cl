@@ -59,26 +59,54 @@ kernel void convert_level(global const uchar *pixels, global const uchar4 *palet
                           global const float *lut,
                           global const float4 *prev, global float4 *linear,
                           global float *xyb, int w, int h, int pw, int ph, int bg) {
+#ifdef TILE
+    // Pad the local rows to avoid bank conflicts on transposed reads.
+    local float tile[3][TILE][TILE+1];
+    int tx = get_local_id(0) % TILE, ty = get_local_id(0) / TILE;
+    int groups = (w + TILE - 1) / TILE;
+    int ox = (get_group_id(0) % groups) * TILE;
+    int oy = (get_group_id(0) / groups) * TILE;
+    int x = ox + tx, y = oy + ty;
+    int i = y*w + x;
+#else
     int i = get_global_id(0);
-    if (i >= w*h) return;
     int x = i % w, y = i / w;
-    float3 rgb;
-    if (bg >= 0) {
-        int pos = mirror(y, ph) * pw + mirror(x, pw);
-        uchar4 p = indexed ? palette[pixels[pos]] : vload4(pos, pixels);
-        lut += bg * 65536 + (int)p.w * 256;
-        rgb = (float3)(lut[p.x], lut[p.y], lut[p.z]);
-    } else {
-        int a = (y * 2) * pw, b = min(y * 2 + 1, ph - 1) * pw;
-        int l = x * 2, r = min(l + 1, pw - 1);
-        rgb = (prev[a + l] + prev[a + r] + prev[b + l] + prev[b + r]).xyz * 0.25f;
+#endif
+    if (x < w && y < h) {
+        float3 rgb;
+        if (bg >= 0) {
+            int pos = mirror(y, ph) * pw + mirror(x, pw);
+            uchar4 p = indexed ? palette[pixels[pos]] : vload4(pos, pixels);
+            lut += bg * 65536 + (int)p.w * 256;
+            rgb = (float3)(lut[p.x], lut[p.y], lut[p.z]);
+        } else {
+            int a = (y * 2) * pw, b = min(y * 2 + 1, ph - 1) * pw;
+            int l = x * 2, r = min(l + 1, pw - 1);
+            rgb = (prev[a + l] + prev[a + r] + prev[b + l] + prev[b + r]).xyz * 0.25f;
+        }
+        linear[i] = (float4)(rgb, 0.f);
+        float3 v = positive_xyb(rgb);
+#ifdef TILE
+        tile[0][ty][tx] = v.x;
+        tile[1][ty][tx] = v.y;
+        tile[2][ty][tx] = v.z;
+#else
+        int j = x * h + y;
+        xyb[j] = v.x;
+        xyb[j + w*h] = v.y;
+        xyb[j + 2*w*h] = v.z;
+#endif
     }
-    linear[i] = (float4)(rgb, 0.f);
-    float3 v = positive_xyb(rgb);
-    int j = x * h + y;
-    xyb[j] = v.x;
-    xyb[j + w*h] = v.y;
-    xyb[j + 2*w*h] = v.z;
+#ifdef TILE
+    // Every lane reaches the barrier, including those outside a partial tile.
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (ox + ty < w && oy + tx < h) {
+        int j = (ox + ty)*h + oy + tx;
+        xyb[j] = tile[0][tx][ty];
+        xyb[j + w*h] = tile[1][tx][ty];
+        xyb[j + 2*w*h] = tile[2][tx][ty];
+    }
+#endif
 }
 
 // Six planes for a reference (means and second moments), nine for a
@@ -89,62 +117,102 @@ float sample_at(global const float *img, global const float *ref, int i, int op)
 }
 
 kernel void horizontal(global const float *img, global const float *ref, global float *tmp,
-                       constant float4 *coeff, int w, int h, int planes) {
+                       constant float4 *coeff, int w, int h, int planes, int stride) {
     int id = get_global_id(0);
     if (id >= planes*h) return;
     int y = id % h, plane = id / h, op = plane / 3;
     int start = (plane % 3) * w * h + y;
     img += start;
     ref += start;
-    tmp += (plane * h + y) * w;
+    tmp += (plane * h + y) * stride;
     float3 last = 0.f, older = 0.f;
     // Coefficients are supplied by fast-ssim2 in groups of four lanes.
     int x = -4;
-    while (x < w) {
-        if (x >= 8 && x + 7 < w) {
-            float4 s;
-            for (int j = 0; j < 4; ++j)
-                s[j] = sample_at(img, ref, (x+j-6)*h, op) + sample_at(img, ref, (x+j+4)*h, op);
-            float4 value[3];
-            for (int c = 0; c < 3; ++c) {
-                float4 k = coeff[c];
-                float4 a = k * s.x;
-                a = fma((float4)(0.f, k.xyz), (float4)s.y, a);
-                a = fma((float4)(0.f, 0.f, k.xy), (float4)s.z, a);
-                a.w = fma(k.x, s.w, a.w);
-                a = fma(coeff[c+6], (float4)older[c], a);
-                a = fma(coeff[c+3], (float4)last[c], a);
-                older[c] = a.z;
-                last[c] = a.w;
-                value[c] = a;
-            }
-            vstore4(value[0] + (value[1] + value[2]), 0, tmp + x);
-            x += 4;
-        } else {
-            float s = x >= 6 ? sample_at(img, ref, (x-6)*h, op) : 0.f;
-            if (x + 4 < w) s += sample_at(img, ref, (x+4)*h, op);
-            float3 v = (float3)(coeff[0].x, coeff[1].x, coeff[2].x) * s - older;
-            v = fma((float3)(coeff[3].x, coeff[4].x, coeff[5].x), last, v);
-            older = last;
-            last = v;
-            if (x >= 0) tmp[x] = v.x + (v.y + v.z);
-            ++x;
+    for (; x < min(8, w); ++x) {
+        float s = x >= 6 ? sample_at(img, ref, (x-6)*h, op) : 0.f;
+        if (x + 4 < w) s += sample_at(img, ref, (x+4)*h, op);
+        float3 v = (float3)(coeff[0].x, coeff[1].x, coeff[2].x) * s - older;
+        v = fma((float3)(coeff[3].x, coeff[4].x, coeff[5].x), last, v);
+        older = last;
+        last = v;
+        if (x >= 0) tmp[x] = v.x + (v.y + v.z);
+    }
+    // At x=8 the three vectors cover samples 2..13. The two taps are
+    // ten pixels apart, so advancing by four needs only four new loads.
+    float4 p0, p1, p2;
+    if (x + 7 < w) {
+        for (int j = 0; j < 4; ++j) {
+            p0[j] = sample_at(img, ref, (2+j)*h, op);
+            p1[j] = sample_at(img, ref, (6+j)*h, op);
+            p2[j] = sample_at(img, ref, (10+j)*h, op);
         }
+    }
+    for (; x + 7 < w; x += 4) {
+        float4 next;
+        for (int j = 0; j < 4; ++j)
+            next[j] = sample_at(img, ref, min(x+j+6, w-1)*h, op);
+        float4 s = p0 + (float4)(p2.zw, next.xy);
+        p0 = p1;
+        p1 = p2;
+        p2 = next;
+        float4 value[3];
+        for (int c = 0; c < 3; ++c) {
+            float4 k = coeff[c];
+            float4 a = k * s.x;
+            a = fma((float4)(0.f, k.xyz), (float4)s.y, a);
+            a = fma((float4)(0.f, 0.f, k.xy), (float4)s.z, a);
+            a.w = fma(k.x, s.w, a.w);
+            a = fma(coeff[c+6], (float4)older[c], a);
+            a = fma(coeff[c+3], (float4)last[c], a);
+            older[c] = a.z;
+            last[c] = a.w;
+            value[c] = a;
+        }
+        float4 out = value[0] + (value[1] + value[2]);
+        if (stride % 4 == 0)
+            ((global float4 *)tmp)[x/4] = out;
+        else
+            vstore4(out, 0, tmp + x);
+    }
+    for (; x < w; ++x) {
+        float s = x >= 6 ? sample_at(img, ref, (x-6)*h, op) : 0.f;
+        if (x + 4 < w) s += sample_at(img, ref, (x+4)*h, op);
+        float3 v = (float3)(coeff[0].x, coeff[1].x, coeff[2].x) * s - older;
+        v = fma((float3)(coeff[3].x, coeff[4].x, coeff[5].x), last, v);
+        older = last;
+        last = v;
+        if (x >= 0) tmp[x] = v.x + (v.y + v.z);
     }
 }
 
-kernel void vertical(global const float *tmp, global float *blur, constant float4 *coeff, int w, int h, int planes) {
+kernel void vertical(global const float *tmp, global float *blur, constant float4 *coeff, int w, int h, int planes, int stride) {
     int id = get_global_id(0);
     if (id >= planes*w) return;
     int start = (id / w) * w * h + id % w;
-    tmp += start;
+    tmp += (id / w) * stride * h + id % w;
     blur += start;
     float3 k = (float3)(coeff[0].x, coeff[1].x, coeff[2].x);
     float3 d = (float3)(coeff[3].x, coeff[4].x, coeff[5].x);
     float3 last = 0.f, older = 0.f;
-    for (int y = -4; y < h; ++y) {
-        float s = y >= 6 ? tmp[(y-6)*w] : 0.f;
-        if (y + 4 < h) s += tmp[(y+4)*w];
+    int y = -4;
+    for (; y < min(6, h); ++y) {
+        float s = y >= 6 ? tmp[(y-6)*stride] : 0.f;
+        if (y + 4 < h) s += tmp[(y+4)*stride];
+        float3 v = fma(k, (float3)s, fma(d, last, -older));
+        older = last;
+        last = v;
+        if (y >= 0) blur[y*w] = v.x + (v.y + v.z);
+    }
+    for (; y + 4 < h; ++y) {
+        float s = tmp[(y-6)*stride] + tmp[(y+4)*stride];
+        float3 v = fma(k, (float3)s, fma(d, last, -older));
+        older = last;
+        last = v;
+        blur[y*w] = v.x + (v.y + v.z);
+    }
+    for (; y < h; ++y) {
+        float s = y >= 6 ? tmp[(y-6)*stride] : 0.f;
+        if (y + 4 < h) s += tmp[(y+4)*stride];
         float3 v = fma(k, (float3)s, fma(d, last, -older));
         older = last;
         last = v;

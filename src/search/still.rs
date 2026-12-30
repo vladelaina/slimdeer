@@ -1,6 +1,6 @@
 //! Full-resolution search and the per-image state shared by WebP's two targets.
 use super::{full_auto_target, par, BoxError, Report, Scorer, Search, Settings, Variant, DEFAULT_VARIANTS};
-use crate::codec::{encode_candidate, encode_palette};
+use crate::codec::encode_palette;
 
 /// State determined entirely by one pixel grid, independent of the target.
 /// Leave evaluations, scores, rankings and counters in the individual pass.
@@ -114,7 +114,7 @@ impl Search<'_> {
             }
         };
         let ((colors, variant), miss) = self.best(target, variants)?;
-        let png = self.encoded_with((colors, variant), encode_palette).to_vec();
+        let png = self.encoded((colors, variant)).to_vec();
         let score = self.evaluate(colors, variant)?;
         let report = Report {
             target,
@@ -141,7 +141,7 @@ impl Search<'_> {
         let missing: Vec<_> = keys.iter().copied().filter(|k| self.evaluations[k].png.is_none()).collect();
         let files = par::map(&missing, |key| {
             let e = &self.evaluations[key];
-            encode_candidate(&e.palette, &e.indices, self.w, self.h)
+            encode_palette(&e.palette, &e.indices, self.w, self.h)
         });
         for (key, file) in missing.into_iter().zip(files) {
             self.evaluations.get_mut(&key).unwrap().png = Some(file);

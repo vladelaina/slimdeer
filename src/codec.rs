@@ -44,20 +44,10 @@ pub(crate) fn rgba_of(data: &[u8], color_type: png::ColorType) -> Result<Vec<RGB
 }
 
 pub fn encode_palette(palette: &[RGBA], indices: &[u8], w: usize, h: usize) -> Vec<u8> {
-    write_palette(palette, indices, w, h, true)
-}
-
-/// Candidate encoders already run concurrently. Keep nested row work
-/// for the final still image, where there is no outer candidate group.
-pub(crate) fn encode_candidate(palette: &[RGBA], indices: &[u8], w: usize, h: usize) -> Vec<u8> {
-    write_palette(palette, indices, w, h, false)
-}
-
-fn write_palette(palette: &[RGBA], indices: &[u8], w: usize, h: usize, final_image: bool) -> Vec<u8> {
     let (palette, depth, rows) = pack(palette, indices, w);
     let mut png = start(w, h, depth, 3);
     palette_chunks(&mut png, &palette);
-    chunk(&mut png, b"IDAT", &filter::palette_idat(&rows, final_image));
+    chunk(&mut png, b"IDAT", &filter::palette_idat(&rows));
     chunk(&mut png, b"IEND", &[]);
     png
 }
@@ -258,7 +248,6 @@ mod tests {
                 let expected = compress_to_vec_zlib(&filter::unfiltered(&rows), 1).len() + 4 * palette.len();
                 assert_eq!(palette_size_hint(&palette, &indices, 33), expected);
                 let file = encode_palette(&palette, &indices, 33, 5);
-                assert_eq!(file, encode_candidate(&palette, &indices, 33, 5));
                 let result = decode(&file).unwrap();
                 assert!(result.pixels.iter().zip(&indices).all(|(p, &i)| *p == palette[i as usize]));
             }

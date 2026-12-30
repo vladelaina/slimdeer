@@ -43,7 +43,7 @@ use fast_ssim2::{PixelDescriptor, PixelSlice, Ssimulacra2Config, Ssimulacra2Refe
 use rgb::ComponentBytes;
 
 use crate::apng::{self, Timing};
-use crate::codec::{encode_candidate, encode_palette};
+use crate::codec::encode_palette;
 use crate::palette::{self, fits_palette, refine_palette, wu_palette};
 use crate::remap::{prefer_neighbours, remap};
 use crate::{par, Device, Settings, RGBA};
@@ -560,7 +560,7 @@ fn run_frames(
     };
     let score = full.evaluate(colors, variant)?;
     let preview_score = preview.evaluate(colors, variant)?; // already scored on the way here
-    let png = full.encoded_with((colors, variant), encode_palette).to_vec();
+    let png = full.encoded((colors, variant)).to_vec();
     let report = Report {
         target,
         colors,
@@ -1076,10 +1076,6 @@ impl<'p> Search<'p> {
     }
 
     fn encoded(&mut self, key: (u32, Variant)) -> &[u8] {
-        self.encoded_with(key, encode_candidate)
-    }
-
-    fn encoded_with(&mut self, key: (u32, Variant), still: impl FnOnce(&[RGBA], &[u8], usize, usize) -> Vec<u8>) -> &[u8] {
         let (w, h, t0) = (self.w, self.h, self.tick());
         if self.evaluations[&key].png.is_none() {
             if self.evaluations[&key].indices.is_empty() {
@@ -1089,7 +1085,7 @@ impl<'p> Search<'p> {
             let e = self.evaluations.get_mut(&key).unwrap();
             e.png = Some(match self.timing {
                 Some(timing) => apng::encode(&e.palette, &e.indices, w, h, timing),
-                None => still(&e.palette, &e.indices, w, h),
+                None => encode_palette(&e.palette, &e.indices, w, h),
             });
             if self.frames > 1 && e.score.is_some() {
                 e.indices = Vec::new();

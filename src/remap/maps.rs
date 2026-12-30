@@ -18,11 +18,51 @@ pub(super) struct Band {
     pub(super) colors: usize,
 }
 
+impl Band {
+    // Bound both memory and probe length. If a cluster gets too long the
+    // caller rebuilds the entire band with the ordinary randomized map.
+    fn compact(part: &[RGBA]) -> Option<Self> {
+        if part.len() > 70_000 || !part.iter().all(|p| p.a == 255) {
+            return None;
+        }
+        let size = (part.len() * 2).next_power_of_two();
+        let mut slots = vec![0u64; size];
+        let mut colors = 0;
+        let mut ids = Vec::with_capacity(part.len());
+        'pixels: for p in part {
+            // Opaque keys always have a nonzero top byte. Zero marks an empty slot.
+            let key = u32::from_le_bytes([p.r, p.g, p.b, p.a]);
+            let hash = (key ^ (key >> 16)).wrapping_mul(0x7feb352d);
+            let hash = (hash ^ (hash >> 15)).wrapping_mul(0x846ca68b);
+            let mut at = hash as usize & (size - 1);
+            for _ in 0..64 {
+                let slot = slots[at];
+                if slot as u32 == key {
+                    ids.push((slot >> 32) as u32);
+                    continue 'pixels;
+                }
+                if slot == 0 {
+                    slots[at] = key as u64 | (colors as u64) << 32;
+                    ids.push(colors as u32);
+                    colors += 1;
+                    continue 'pixels;
+                }
+                at = (at + 1) & (size - 1);
+            }
+            return None;
+        }
+        Some(Self { ids, colors })
+    }
+}
+
 impl Prepared {
     pub fn new(pixels: &[RGBA], w: usize, h: usize) -> Self {
         let mut maps = Self::prepare(pixels, w, h, true);
         let bands: Vec<_> = pixels.chunks(BAND * w).collect();
         maps.bands = par::map(&bands, |part| {
+            if let Some(band) = Band::compact(part) {
+                return band;
+            }
             let mut lookup = HashMap::with_capacity(part.len().min(par::CHUNK));
             let ids = part
                 .iter()
@@ -144,6 +184,18 @@ fn smooth_map(contrast: &[f32], w: usize, h: usize) -> Vec<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_bands_preserve_first_occurrence_and_fall_back() {
+        let black = RGBA::new(0, 0, 0, 255);
+        let red = RGBA::new(255, 0, 0, 255);
+        let blue = RGBA::new(0, 0, 255, 255);
+        let band = Band::compact(&[red, black, red, blue, black]).unwrap();
+        assert_eq!(band.ids, [0, 1, 0, 2, 1]);
+        assert_eq!(band.colors, 3);
+        assert!(Band::compact(&[RGBA::new(0, 0, 0, 0)]).is_none());
+        assert!(Band::compact(&vec![black; 70_001]).is_none());
+    }
+
     #[test]
     fn three_channel_errors_keep_the_same_gradient_indices() {
         let (w, h) = (151, 139);

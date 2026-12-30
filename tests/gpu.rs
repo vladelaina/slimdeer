@@ -18,7 +18,7 @@ fn pixels(w: usize, h: usize, alpha: bool) -> Vec<RGBA> {
 #[ignore = "requires OpenCL GPU"]
 fn gpu_scores_match_cpu_for_odd_sizes_enlargement_padding_and_alpha() {
     eprintln!("GPU: {}", Device::Gpu.name().unwrap());
-    for (w, h) in [(317, 189), (174, 131), (15, 13), (271, 3), (1, 1)] {
+    for (w, h) in [(17, 19), (16, 16), (31, 17), (33, 32), (317, 189), (174, 131), (15, 13), (271, 3), (1, 1)] {
         for alpha in [false, true] {
             let source = pixels(w, h, alpha);
             let cpu = Scorer::new(&source, w, h).unwrap();

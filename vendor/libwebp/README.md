@@ -14,6 +14,9 @@ same bytes for the same input, as slimdeer's PNG output does.
   for lossy encoding, reconstruction, upsampling and color conversion. Other SIMD backends,
   mux, demux, tools and build files are omitted. The local `src/webp/config.h` documents the
   per-file build configuration.
+- In `src/enc/quant_enc.c`, the intra 4×4 search skips modes when the header
+  cost alone or the header cost plus reconstruction error already matches
+  or exceeds the best score. Equal scores keep the earlier mode.
 - The local change in `src/enc/filter_enc.c` uses `glue/filter_ssim.h` for
   filter selection. It factors the 7×7 integer kernel into two passes and
   reuses identical planes within a macroblock. It keeps the reference SSIM

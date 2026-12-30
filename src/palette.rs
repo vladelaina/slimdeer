@@ -91,10 +91,17 @@ fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: us
             // Index 255 can mean a tie, or the last of 256 centers. All
             // other indices already have a unique winner. Keep the CPU's
             // exact tie order without building its index on every round.
-            for (i, pick) in picks.iter_mut().enumerate() {
-                if *pick == u8::MAX {
-                    let search = nearest.get_or_insert_with(|| Nearest::new(centers));
-                    *pick = search.find_opaque(&entries[i].0, use_hint.then_some(assigned[i])).0;
+            const LANES: usize = 64;
+            for (block, chunk) in picks.chunks_mut(LANES).enumerate() {
+                if !chunk.contains(&u8::MAX) {
+                    continue;
+                }
+                let search = nearest.get_or_insert_with(|| Nearest::new(centers));
+                for (offset, pick) in chunk.iter_mut().enumerate() {
+                    if *pick == u8::MAX {
+                        let i = block * LANES + offset;
+                        *pick = search.find_opaque(&entries[i].0, use_hint.then_some(assigned[i])).0;
+                    }
                 }
             }
         } else {

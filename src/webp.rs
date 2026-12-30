@@ -322,7 +322,17 @@ fn photo_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp, Error
 /// A WebP file as RGBA, decoded as browsers decode it.
 pub fn decode(webp: &[u8]) -> Result<codec::Bitmap, Error> {
     let image = libwebp::decode(webp)?;
-    Ok(codec::Bitmap { pixels: image.rgba.as_rgba().to_vec(), width: image.width, height: image.height })
+    let bytes = image.rgba;
+    let pixels = if bytes.len().is_multiple_of(4) && bytes.capacity().is_multiple_of(4) {
+        const { assert!(size_of::<RGBA>() == 4 && align_of::<RGBA>() == 1) };
+        let (ptr, len, capacity) = bytes.into_raw_parts();
+        // SAFETY: RGBA8 is four consecutive u8 fields in RGBA order. Every bit
+        // pattern is valid and the allocation's byte size and alignment stay identical.
+        unsafe { Vec::from_raw_parts(ptr.cast::<RGBA>(), len / 4, capacity / 4) }
+    } else {
+        bytes.as_rgba().to_vec()
+    };
+    Ok(codec::Bitmap { pixels, width: image.width, height: image.height })
 }
 
 /// A lossy file, scored.

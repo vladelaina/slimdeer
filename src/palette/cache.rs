@@ -1,6 +1,5 @@
 //! Immutable data shared by the palette searches of one small opaque image.
-//! Build this before spawning independent searches. No worker waits for another
-//! worker to initialize a cache while running nested Rayon tasks.
+//! The only lazy data is a per-channel sort order, built without nested Rayon work.
 use super::{
     cuts::Cuts,
     histogram::{convert_counts, entries, histogram, pixel_ids, sort_counts},
@@ -14,6 +13,7 @@ pub(crate) struct Prepared {
     pub samples: Vec<Color>,
     ids: Vec<u32>,
     cuts: Cuts,
+    orders: super::median::Orders,
     plain: Option<Checkpoint>,
 }
 
@@ -64,7 +64,7 @@ impl Prepared {
         } else {
             None
         };
-        Ok(Self { maps, entries, samples, ids, cuts, plain })
+        Ok(Self { maps, entries, samples, ids, cuts, plain, orders: Default::default() })
     }
 
     pub(super) fn centers(&self, weights: Option<&[u8]>, colors: usize, rounds: usize, device: Device) -> Result<Vec<Color>, Error> {
@@ -90,7 +90,9 @@ impl Prepared {
         if entries.len() <= colors {
             return Ok(entries.into_iter().map(|e| e.0).collect());
         }
-        let mut centers = median_cut(&mut entries, colors, None);
+        // Removing a zero-weight entry would invalidate the cached permutation.
+        let same_order = weights.is_some() && self.has_ids() && entries.len() == self.entries.len();
+        let mut centers = super::median::cut(&mut entries, colors, None, same_order.then_some(&self.orders));
         kmeans(&entries, &mut centers, 0, rounds, None, device)?;
         Ok(centers)
     }
@@ -113,11 +115,7 @@ impl Prepared {
         // Every entry came from at least one pixel. A positive weight
         // everywhere leaves the order and length of the histogram intact.
         if !weights.contains(&0) {
-            let mut entries = self.entries.clone();
-            for (entry, weight) in entries.iter_mut().zip(totals) {
-                entry.1 = weight;
-            }
-            return entries;
+            return self.entries.iter().zip(totals).map(|(&(color, _), weight)| (color, weight)).collect();
         }
         self.entries.iter().zip(totals).filter_map(|(&(color, _), weight)| (weight > 0.).then_some((color, weight))).collect()
     }

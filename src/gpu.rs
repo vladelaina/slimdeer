@@ -20,12 +20,13 @@ use opencl3::{
     memory::{Buffer, ClMem, CL_MEM_READ_WRITE},
     platform::get_platforms,
     program::Program,
-    types::CL_BLOCKING,
+    types::{CL_BLOCKING, CL_NON_BLOCKING},
 };
 
 use crate::codec::Error;
 
 const BLOCK: usize = 128;
+const TILE: usize = 16;
 
 struct Runtime {
     name: String,
@@ -62,6 +63,7 @@ struct Engine {
     context: Context,
     queue: CommandQueue,
     convert: Kernel,
+    tiled: bool,
     horizontal: Kernel,
     vertical: Kernel,
     maps: Kernel,
@@ -80,6 +82,7 @@ struct Scratch {
     linear: [Buffer<f32>; 2],
     candidate: Planes,
     tmp: Buffer<f32>,
+    tmp_capacity: usize,
     sums: Buffer<f64>,
 }
 
@@ -101,13 +104,22 @@ impl Planes {
 
 impl Scratch {
     fn new(ctx: &Context, n: usize) -> Result<Self, Error> {
+        // Give small odd-width images room for aligned rows. Keep the
+        // original allocation for large images or on allocation failure.
+        let extra = if n <= crate::par::WORKING_PIXELS { n.div_ceil(96) } else { 0 };
+        let (tmp, tmp_capacity) = match alloc(ctx, 9 * (n + extra)) {
+            Ok(buffer) => (buffer, n + extra),
+            Err(_) if extra > 0 => (alloc(ctx, 9 * n)?, n),
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             capacity: n,
             pixels: alloc(ctx, 4 * n)?,
             palette: alloc(ctx, 4 * 256)?,
             linear: [alloc(ctx, 4 * n)?, alloc(ctx, 4 * n.div_ceil(2))?],
             candidate: Planes::new(ctx, n, false)?,
-            tmp: alloc(ctx, 9 * n)?,
+            tmp,
+            tmp_capacity,
             sums: alloc(ctx, 6 * 3 * 6 * groups(n))?,
         })
     }
@@ -218,7 +230,22 @@ impl Engine {
         let context = Context::from_device(&device)?;
         let queue = CommandQueue::create_default(&context, 0)?;
         let options = format!("-cl-std=CL1.2 -cl-fp32-correctly-rounded-divide-sqrt -DBLOCK={BLOCK}");
-        let program = Program::create_and_build_from_source(&context, include_str!("gpu/ssim.cl"), &options)?;
+        // Compile only one program on the normal path. Some drivers limit
+        // the kernel's work group size more strictly than the device limit.
+        let build = |opts: &str| -> Result<_, Error> {
+            let program = Program::create_and_build_from_source(&context, include_str!("gpu/ssim.cl"), opts)?;
+            let convert = Kernel::create(&program, "convert_level")?;
+            Ok((program, convert))
+        };
+        let tiled = device.max_work_group_size().unwrap_or(0) >= TILE * TILE
+            && device.max_work_item_sizes().unwrap_or_default().first().copied().unwrap_or(0) >= TILE * TILE;
+        let (program, convert, tiled) = match tiled.then(|| build(&format!("{options} -DTILE={TILE}"))) {
+            Some(Ok((program, kernel))) if kernel.get_work_group_size(device.id()).unwrap_or(0) >= TILE * TILE => (program, kernel, true),
+            _ => {
+                let (program, kernel) = build(&options)?;
+                (program, kernel, false)
+            }
+        };
 
         // Reuse the CPU's exact sRGB conversion for every (alpha, value)
         // pair, including the captured 8-bit lookup for opaque pixels.
@@ -244,7 +271,8 @@ impl Engine {
             lut,
             coefficients,
             scratch: None,
-            convert: Kernel::create(&program, "convert_level")?,
+            convert,
+            tiled,
             horizontal: Kernel::create(&program, "horizontal")?,
             vertical: Kernel::create(&program, "vertical")?,
             maps: Kernel::create(&program, "maps")?,
@@ -279,11 +307,15 @@ impl Engine {
             let p = if reference { &level.source } else { &s.candidate };
             let planes = if reference { 6 } else { 9 };
             let input = if i == 0 { bg } else { -1 };
+            let (global, local) =
+                if self.tiled { (level.w.next_multiple_of(TILE) * level.h.next_multiple_of(TILE), TILE * TILE) } else { (n.next_multiple_of(BLOCK), BLOCK) };
+            let aligned = level.w.next_multiple_of(4);
+            let stride = if aligned * level.h <= s.tmp_capacity { aligned as i32 } else { w };
             dispatch!(
                 self.queue,
                 self.convert,
-                n.next_multiple_of(BLOCK),
-                BLOCK,
+                global,
+                local,
                 s.pixels.get(),
                 s.palette.get(),
                 indexed as i32,
@@ -308,7 +340,8 @@ impl Engine {
                 self.coefficients.get(),
                 w,
                 h,
-                planes as i32
+                planes as i32,
+                stride
             );
             dispatch!(
                 self.queue,
@@ -320,7 +353,8 @@ impl Engine {
                 self.coefficients.get(),
                 w,
                 h,
-                planes as i32
+                planes as i32,
+                stride
             );
             if !reference {
                 dispatch!(
@@ -387,6 +421,22 @@ pub(super) struct Assignments {
     count: usize,
 }
 
+struct CenterUpload {
+    data: Vec<[f32; 4]>,
+    pending: Option<opencl3::event::Event>,
+}
+
+impl Drop for CenterUpload {
+    fn drop(&mut self) {
+        if let Some(event) = &self.pending {
+            if event.wait().is_err() {
+                // The driver may still hold the pointer if it failed to wait.
+                std::mem::forget(std::mem::take(&mut self.data));
+            }
+        }
+    }
+}
+
 fn opaque_color(c: &crate::color::Color) -> [f32; 4] {
     [c[0], c[1], c[2], 0.]
 }
@@ -408,11 +458,10 @@ impl Assignments {
         let data: Vec<_> = centers.iter().map(opaque_color).collect();
         let engine = runtime()?.queue.lock().map_err(|_| "GPU queue unavailable")?;
         let n = self.count;
-        // SAFETY: at most 256 centers. The read and write both block, and
-        // the kernel only uses entries and indices below n.
-        unsafe {
-            engine.queue.enqueue_write_buffer(&mut self.centers, CL_BLOCKING, 0, data.as_flattened(), &[])?;
-        }
+        // SAFETY: the guard owns the allocation until the in-order read
+        // completes, including when setting arguments or enqueueing fails.
+        let event = unsafe { engine.queue.enqueue_write_buffer(&mut self.centers, CL_NON_BLOCKING, 0, data.as_flattened(), &[])? };
+        let mut upload = CenterUpload { data, pending: Some(event) };
         dispatch!(
             engine.queue,
             engine.assign,
@@ -422,10 +471,11 @@ impl Assignments {
             self.centers.get(),
             self.picks.get(),
             n as i32,
-            data.len() as i32
+            upload.data.len() as i32
         );
         unsafe {
             engine.queue.enqueue_read_buffer(&self.picks, CL_BLOCKING, 0, results, &[])?;
+            upload.pending = None;
         }
         Ok(())
     }

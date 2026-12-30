@@ -13,17 +13,17 @@ pub(crate) fn best_idat(rows: &[Vec<u8>], bpp: usize) -> Vec<u8> {
     best(rows, bpp, false)
 }
 
-pub(super) fn palette_idat(rows: &[Vec<u8>], final_image: bool) -> Vec<u8> {
-    best(rows, 1, final_image)
+pub(super) fn palette_idat(rows: &[Vec<u8>]) -> Vec<u8> {
+    best(rows, 1, true)
 }
 
 pub(super) fn unfiltered(rows: &[Vec<u8>]) -> Vec<u8> {
     filter_rows(rows, 1, Strategy::Fixed(0), false)
 }
 
-fn best(rows: &[Vec<u8>], bpp: usize, final_image: bool) -> Vec<u8> {
+fn best(rows: &[Vec<u8>], bpp: usize, palette: bool) -> Vec<u8> {
     let strategies = [Strategy::Fixed(0), Strategy::Fixed(1), Strategy::Fixed(2), Strategy::Fixed(4), Strategy::Adaptive];
-    let encode = |&s: &Strategy| compress_to_vec_zlib(&filter_rows(rows, bpp, s, final_image), 4);
+    let encode = |&s: &Strategy| compress_to_vec_zlib(&filter_rows(rows, bpp, s, palette), 4);
     // Keep strategy order for equal-length files and bound concurrent deflate buffers.
     if cfg!(feature = "parallel") && (8_192..=crate::par::WORKING_PIXELS).contains(&(rows.len() * rows.first().map_or(0, Vec::len))) {
         crate::par::map(&strategies, encode).into_iter().min_by_key(Vec::len).unwrap()
@@ -32,7 +32,7 @@ fn best(rows: &[Vec<u8>], bpp: usize, final_image: bool) -> Vec<u8> {
     }
 }
 
-fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy, final_image: bool) -> Vec<u8> {
+fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy, palette: bool) -> Vec<u8> {
     let width = rows.first().map_or(0, Vec::len);
     let stride = width + 1;
     let zero = vec![0; width];
@@ -44,14 +44,14 @@ fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy, final_image: bo
             let prev = if y == 0 { &zero } else { &rows[y - 1] };
             match strategy {
                 Strategy::Fixed(kind) => {
-                    apply(kind, &rows[y], prev, bpp, final_image, &mut scratch);
+                    apply(kind, &rows[y], prev, bpp, palette, &mut scratch);
                     dst[0] = kind;
                     dst[1..].copy_from_slice(&scratch);
                 }
                 Strategy::Adaptive => {
                     let mut best = u64::MAX;
                     for kind in 0..5 {
-                        apply(kind, &rows[y], prev, bpp, final_image, &mut scratch);
+                        apply(kind, &rows[y], prev, bpp, palette, &mut scratch);
                         let cost = scratch.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum::<u64>();
                         if cost < best {
                             best = cost;
@@ -64,7 +64,7 @@ fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy, final_image: bo
         }
     };
     // The previous row is always the original, even at a block boundary.
-    if final_image && matches!(strategy, Strategy::Adaptive) && rows.len() >= 32 && (8192..=crate::par::WORKING_PIXELS).contains(&(rows.len() * width)) {
+    if palette && matches!(strategy, Strategy::Adaptive) && rows.len() >= 32 && (8192..=crate::par::WORKING_PIXELS).contains(&(rows.len() * width)) {
         crate::par::fill(&mut out, 32 * stride, fill);
     } else {
         fill(0, &mut out);
@@ -72,7 +72,7 @@ fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy, final_image: bo
     out
 }
 
-fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, final_image: bool, out: &mut Vec<u8>) {
+fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, palette: bool, out: &mut Vec<u8>) {
     out.clear();
     match kind {
         0 => return out.extend_from_slice(row),
@@ -84,7 +84,7 @@ fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, final_image: bool, out: 
         2 => return out.extend(row.iter().zip(prev).map(|(a, b)| a.wrapping_sub(*b))),
         _ => {}
     }
-    if final_image && bpp == 1 && !row.is_empty() {
+    if palette && bpp == 1 && !row.is_empty() {
         out.resize(row.len(), 0);
         out[0] = row[0].wrapping_sub(if kind == 3 { prev[0] / 2 } else { prev[0] });
         if kind == 3 {
@@ -127,14 +127,14 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 mod tests {
     use super::*;
     #[test]
-    fn final_filters_match_candidate_filters_at_block_edges() {
+    fn palette_filters_match_generic_filters_at_block_edges() {
         // Include the first pixel, first row, partial block and Paeth ties.
         for (w, h) in [(1, 1), (17, 3), (259, 65)] {
             let rows: Vec<Vec<u8>> = (0..h).map(|y| (0..w).map(|x| ((x * x + 31 * y + x * y) % 256) as u8).collect()).collect();
             for strategy in [Strategy::Fixed(3), Strategy::Fixed(4), Strategy::Adaptive] {
                 assert_eq!(filter_rows(&rows, 1, strategy, true), filter_rows(&rows, 1, strategy, false));
             }
-            assert_eq!(palette_idat(&rows, true), palette_idat(&rows, false));
+            assert_eq!(palette_idat(&rows), best_idat(&rows, 1));
         }
     }
 }
