@@ -114,7 +114,7 @@ slimdeer photo.jpg                 # photo.min.jpg, at a quality picked for it
 slimdeer *.png -d dist             # dist/NAME.png for each
 slimdeer -r assets -d dist         # PNG, JPEG and still WebP files under assets, into the same folders under dist
 slimdeer --device gpu -v shot.webp # shot.min.webp, with GPU processing and per-file timing
-slimdeer --webp-fast -r photos -d dist --format webp  # reuse work in the full WebP search
+slimdeer -r photos -d dist --format webp  # convert a folder to WebP
 slimdeer logo.png --format webp    # logo.min.webp (also avif; from a PNG or a JPEG)
 slimdeer in.png -o out.avif        # out.avif, the format as its name says
 slimdeer shot.png --target 90      # a fixed SSIMULACRA2 score: 90 looks lossless, 70 is high quality
@@ -126,11 +126,9 @@ The CLI stays quiet on success. Use `-v` for sizes and per-file times or `--json
 
 Still WebP inputs stay WebP. The search compares a palette version and lossy WebP against the decoded original, preserving any ICC profile. It keeps the original bytes if the candidate is larger or falls short of the quality target. Animated WebP input is unsupported.
 
-With `--webp-fast` or `settings.webp.fast = true`, the encoder uses the same quality target, palette comparison, lossy candidates and selection rules as the default WebP search. On the same build and device with the same settings, both modes are designed to produce byte-identical WebP files. The JSON reports include the same candidate details. Output paths and elapsed times can differ.
+WebP compression always uses the optimized search. PNG and still WebP inputs retain the palette comparison. Older scripts can still pass `--webp-fast` with no effect. Rust callers should remove the former `WebpOptions::fast` field from their settings.
 
-For images up to one megapixel at the default preview setting, fast mode can reuse the source scoring data and palettes if the automatic target changes. The original and the preview have separate caches. Each pass ranks and verifies its own candidates. The encoder can also prepare lossless WebP while optimizing the palette PNG, reusing the result only when its decoded pixels match the final PNG. These optimizations can increase peak memory use. Time savings depend on the image and how much work the searches share.
-
-Earlier versions of `--webp-fast` could skip the palette comparison based on sampling. The current version always performs that comparison for PNG and still WebP inputs. Photos that used to bypass it can take longer.
+For images up to one megapixel at the default preview setting, the encoder can reuse source scoring data and palettes if the automatic target changes. The original and the preview have separate caches. Each pass ranks and verifies its own candidates. The encoder can also prepare lossless WebP while optimizing the palette PNG, reusing the result only when its decoded pixels match the final PNG. These optimizations can increase peak memory use.
 
 With the default build, consecutive still PNGs, JPEGs and still WebPs can share the thread pool in groups of up to three. Each input must be at most one megapixel and 12 MiB. This can raise peak memory use. Writes and reports stay in input order. Each file's time includes waiting for the group. For throughput, divide elapsed time for the command by the number of images.
 
@@ -144,7 +142,7 @@ The default native build includes the `gpu` feature and loads OpenCL only on req
 
 Use `-v` to see the selected GPU and its initialization time. File timings include reads and writes and exclude the one-time OpenCL initialization, which can outweigh the savings on a single image. Pass multiple files in one invocation to share that cost. GPU reductions can differ slightly in the last digits of a score, which can affect close decisions. Run `cargo test --release --test gpu -- --ignored` on a supported machine to compare both modes.
 
-To compare two builds on the same still WebPs, run `python bench/webp_devices.py OLD_EXE NEW_EXE SOURCE_DIR NEW_RESULTS_DIR`. Add `--old-fast` to use the older build's fast mode as the baseline. The script checks that the new build's fast and full results agree on each device, including output hashes and report fields other than timings and output paths. It saves per-trial reports and median times including process startup. It runs one warm-up batch per configuration, five single-image trials per file and three timed batches. Use `--batch-trials 12` for a longer comparison with alternating run order.
+To compare two builds on the same still WebPs, run `python bench/webp_devices.py OLD_EXE NEW_EXE SOURCE_DIR NEW_RESULTS_DIR`. Use `--old-fast` for older builds that required an explicit flag. The script checks repeatability for each build and device, including output hashes and report fields other than timings and output paths. It saves per-trial reports and median times including process startup. It runs one warm-up batch per configuration, five single-image trials per file and three timed batches. Use `--batch-trials 12` for a longer comparison with alternating run order.
 
 ## Browser
 

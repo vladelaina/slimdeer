@@ -40,7 +40,7 @@ impl<'a> WebpSearch<'a> {
             let mut search = Search::new(&bitmap.pixels, w, h, None, options);
             search.ensure_reference()?;
             full = Some(search);
-        } else if options.webp.fast && options.preview_pixels == crate::PREVIEW_PIXELS && w * h <= par::WORKING_PIXELS {
+        } else if options.preview_pixels == crate::PREVIEW_PIXELS && w * h <= par::WORKING_PIXELS {
             let mut cache = Box::<[SourceCache; 2]>::default();
             cache[0].reference = Some(Scorer::on_device(&bitmap.pixels, w, h, options.device)?);
             grids = Some(cache);
@@ -78,8 +78,7 @@ impl<'a> WebpSearch<'a> {
         ahead: impl FnOnce(&[u8]) -> Option<T> + Send,
     ) -> Result<(crate::Compressed, Option<T>), BoxError> {
         let (w, h) = (self.bitmap.width, self.bitmap.height);
-        let overlap = options.webp.fast || w * h > crate::PREVIEW_PIXELS;
-        if !overlap || !par::can_overlap() || w * h > par::WORKING_PIXELS || options.preview_pixels != crate::PREVIEW_PIXELS {
+        if !par::can_overlap() || w * h > par::WORKING_PIXELS || options.preview_pixels != crate::PREVIEW_PIXELS {
             return Ok((self.compress(options)?, None));
         }
         let (searched, report) = self.searched(options)?;
@@ -253,8 +252,7 @@ mod tests {
     fn preview_reuses_sources_but_restarts_ranking_for_the_second_target() {
         let (width, height) = (701, 501);
         let bitmap = crate::codec::Bitmap { pixels: pixels(width, height), width, height };
-        let mut options = Settings::default();
-        options.webp.fast = true;
+        let options = Settings::default();
         let mut shared = WebpSearch::new(None, &bitmap, &options).unwrap();
         let first = shared.compress(&options).unwrap();
         assert!(first.report.preview > 1);

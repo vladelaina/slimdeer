@@ -1,8 +1,8 @@
-"""Compare two slimdeer builds and opt-in fast WebP on a folder of still WebPs.
+"""Compare two slimdeer builds on a folder of still WebPs.
 
 python bench/webp_devices.py OLD_EXE NEW_EXE SOURCE_DIR NEW_RESULTS_DIR [--old-fast] [--batch-trials N]
-Use --old-fast to compare a previous fast build with the new full and fast modes.
-Check the new build's fast and full outputs and reports separately for each device.
+Use --old-fast for an older build that required the fast search flag.
+Check repeatability separately for each build and device.
 Uses a new process for every trial. The first batch warms caches only.
 """
 import argparse
@@ -25,10 +25,8 @@ def check_equal(rows, seen):
                 if k not in ("ms", "file_ms", "output")}
 
     for row in rows:
-        if row["mode"] not in ("fast", "full"):
-            continue
         for report in row["files"]:
-            key = row["device"], report["input"]
+            key = row["mode"], row["device"], report["input"]
             current = stable(report)  # includes the output SHA-256
             expected = seen.setdefault(key, current)
             if current != expected:
@@ -39,7 +37,7 @@ def check_equal(rows, seen):
 
 def run(exe, device, mode, dest, files, trial, batch):
     out = dest / f"{mode}-{device}"
-    flags = ["--webp-fast"] if mode in ("fast", "old-fast") else []
+    flags = ["--webp-fast"] if mode == "old-fast" else []
     args = [exe, "-v", "--json", "--device", device, *flags, "-d", out, *files]
     start = time.perf_counter()
     process = subprocess.run(args, capture_output=True, encoding="utf-8", check=True)
@@ -93,7 +91,7 @@ def main(old, new, source, dest, old_fast=False, batch_trials=3):
     dest.mkdir(parents=True, exist_ok=False)
     sources = {p.name: digest(p) for p in pictures}
     baseline = "old-fast" if old_fast else "old"
-    versions = {baseline: old.resolve(), "full": new.resolve(), "fast": new.resolve()}
+    versions = {baseline: old.resolve(), "new": new.resolve()}
     variants = [(mode, device) for mode in versions for device in ("cpu", "gpu")]
     rows = []
     seen = {}
@@ -111,10 +109,10 @@ def main(old, new, source, dest, old_fast=False, batch_trials=3):
     record(pictures, 0, True, 0)
     for i in range(5):
         for j in range(len(pictures)):
-            record([pictures[(i + j) % len(pictures)]], i + 1, False, (i * 2 + j) % len(variants))
+            record([pictures[(i + j) % len(pictures)]], i + 1, False, (i + j) % len(variants))
     for i in range(batch_trials):
-        # Rotate the starting mode and reverse the order every three batches.
-        record(pictures, i + 1, True, i % 3 * 2, reverse=i // 3 % 2 == 1)
+        # Alternate the starting build and periodically reverse device order.
+        record(pictures, i + 1, True, i % 2 * 2, reverse=i // 2 % 2 == 1)
     if sources != {p.name: digest(p) for p in pictures}:
         raise RuntimeError("Source files changed")
     summary = json.dumps(summarize(rows, pictures, variants), indent=2)

@@ -122,6 +122,9 @@ fn recurses_over_still_webp_without_replacing_the_source() {
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let output = fs::read(dir.join("a.min.WEBP")).unwrap();
     assert!(slimdeer::webp::is_webp(&output) && output.len() <= input.len());
+    let legacy = slimdeer(&dir, &["--webp-fast", "a.WEBP", "-o", "legacy.webp"]);
+    assert!(legacy.status.success());
+    assert_eq!(fs::read(dir.join("legacy.webp")).unwrap(), output);
     assert_eq!(fs::read(dir.join("a.WEBP")).unwrap(), input);
     assert!(!slimdeer(&dir, &["a.WEBP", "-o", "bad.png"]).status.success());
     assert!(!dir.join("bad.png").exists());

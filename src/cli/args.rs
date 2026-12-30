@@ -29,7 +29,6 @@ Options:
                        below it; -d's folder gets the same layout
       --format FORMAT  png, jpeg, webp or avif [default: the input's, or -o's]
                        (a PNG can't become a JPEG, nor a JPEG a PNG)
-      --webp-fast      Reuse WebP search work without changing the output
       --device DEVICE  Search on cpu (default) or gpu (OpenCL)
       --target T       The SSIMULACRA2 score to keep, 0 to 100: 90 looks lossless,
                        70 is high quality [default: auto, about TinyPNG's, per image]
@@ -123,7 +122,8 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Command>, Stri
             "--upscale" => command.upscale = Some(number(&name, value()?)?),
             "--preview-pixels" => settings.preview_pixels = number(&name, value()?)?,
             "--variants" => settings.variants = search::parse_variants(&value()?).map_err(|e| format!("--variants: {e}"))?,
-            "--webp-fast" => settings.webp.fast = true,
+            // Older scripts explicitly opted into the now-default WebP search.
+            "--webp-fast" => {}
             "--webp-method" => settings.webp.method = number(&name, value()?)?,
             "--webp-lossless-level" => settings.webp.slow_lossless_level = Some(number(&name, value()?)?),
             "--webp-sharp-yuv" => settings.webp.sharp_yuv = value()? != "0",

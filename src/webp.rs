@@ -7,8 +7,7 @@
 //! default settings), and where that is smaller, its score becomes the target (at most 90, as for
 //! PNG) and the PNG search runs again for it where its palette might win (PALETTE_REACH).
 //!
-//! Both modes use the same palette, target and candidate selection. Fast mode
-//! shares more of the work between searches on bounded images.
+//! On bounded images the searches share scoring data and palettes.
 //!
 //! - Lossless: the PNG's own pixels (the palette image, or the source where the PNG kept it) as
 //!   lossless WebP. Same pixels, same score; libwebp's palette coding beats oxipng's PNG by 2–31%.
@@ -215,8 +214,7 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
         again
             .then(|| {
                 let options = Settings { target: Some(target), ..settings.clone() };
-                if options.webp.fast { search.compress_ahead(&options, Lossless::prepare) } else { search.compress(&options).map(|png| (png, None)) }
-                    .map_err(|e| e.to_string())
+                search.compress_ahead(&options, Lossless::prepare).map_err(|e| e.to_string())
             })
             .transpose()
     };

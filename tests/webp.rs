@@ -97,46 +97,32 @@ fn gradient(w: usize, h: usize, amplitude: i16) -> Vec<RGBA> {
         .collect()
 }
 
-fn check_fast(input: &[u8], mut settings: Settings) -> webp::CompressedWebp {
-    settings.webp.fast = false;
-    let full = compress_webp(input, &settings).unwrap();
-    settings.webp.fast = true;
-    let fast = compress_webp(input, &settings).unwrap();
-    assert_eq!(fast.json(), full.json());
-    assert_eq!(fast.target.to_bits(), full.target.to_bits());
-    assert_eq!(fast.score.to_bits(), full.score.to_bits());
-    assert_eq!(fast.reference, full.reference);
-    assert!(fast.webp == full.webp);
-    assert!(fast.png.as_ref().map(|p| &p.png) == full.png.as_ref().map(|p| &p.png));
-    fast
-}
-
 #[test]
-fn fast_webp_preserves_full_search_results_on_gradients_and_weak_probes() {
+fn webp_handles_gradients_and_weak_probes() {
     let (w, h) = (320, 192);
     for amplitude in [0, 6] {
         let input = codec::encode_rgba(&gradient(w, h, amplitude), w, h);
-        let fast = check_fast(&input, Settings::default());
-        assert!(fast.png.is_some());
+        let out = compress_webp(&input, &Settings::default()).unwrap();
+        assert!(out.png.is_some());
         if amplitude == 0 {
-            assert_eq!(fast.score, 100.0);
+            assert_eq!(out.score, 100.0);
         } else {
-            assert!(fast.reference.unwrap().1 < 70.0);
+            assert!(out.reference.unwrap().1 < 70.0);
         }
     }
 }
 
 #[test]
-fn fast_webp_searches_above_the_reference_quality_when_needed() {
+fn webp_searches_above_the_reference_quality_when_needed() {
     let (w, h) = (320, 192);
     let input = codec::encode_rgba(&gradient(w, h, 4), w, h);
-    let fast = check_fast(&input, Settings::default());
-    assert!(fast.png.is_some());
-    assert_eq!(fast.quality, Some(71));
+    let out = compress_webp(&input, &Settings::default()).unwrap();
+    assert!(out.png.is_some());
+    assert_eq!(out.quality, Some(71));
 }
 
 #[test]
-fn fast_webp_keeps_the_palette_for_noisy_repeating_colors() {
+fn webp_keeps_the_palette_for_noisy_repeating_colors() {
     let (w, h) = (384, 256);
     for (side, step, colors, base, delta) in [(3, 3, 12, 20, 19), (6, 7, 13, 30, 16), (9, 7, 13, 30, 15)] {
         let mut seed = 42u32;
@@ -151,55 +137,57 @@ fn fast_webp_keeps_the_palette_for_noisy_repeating_colors() {
             })
             .collect();
         let input = codec::encode_rgba(&pixels, w, h);
-        let fast = check_fast(&input, Settings::default());
-        assert_eq!(fast.mode, "lossless");
-        assert!(fast.reference.unwrap().1 >= 70.0);
-        assert!(fast.png.is_some());
+        let out = compress_webp(&input, &Settings::default()).unwrap();
+        assert_eq!(out.mode, "lossless");
+        assert!(out.reference.unwrap().1 >= 70.0);
+        assert!(out.png.is_some());
     }
 }
 
 #[test]
-fn fast_webp_preserves_candidates_metadata_alpha_and_original_fallback() {
+fn webp_preserves_candidates_metadata_alpha_and_original_fallback() {
     use rgb::ComponentBytes;
     let (w, h) = (320, 192);
     let mut pixels = gradient(w, h, 3);
     let input = libwebp::encode_lossless(pixels.as_bytes(), w, h, 3).unwrap();
-    let out = check_fast(&input, Settings::default());
+    let out = compress_webp(&input, &Settings::default()).unwrap();
     assert!(out.png.is_some() && out.reference.is_some() && out.lossless_bytes.is_some() && out.lossless_level.is_some());
     assert!(out.target >= 70.0 && out.score >= out.target && out.webp.len() <= input.len());
-    let strict = check_fast(&input, Settings { target: Some(100.), ..Default::default() });
+    let strict = compress_webp(&input, &Settings { target: Some(100.), ..Default::default() }).unwrap();
     assert!(strict.png.is_some());
     assert_eq!(strict.webp, input);
 
     let profile = b"example ICC";
     let iccp = [&b"P3\0\0"[..], &miniz_oxide::deflate::compress_to_vec_zlib(profile, 6)].concat();
     let png = codec::with_chunks(&codec::encode_rgba(&pixels, w, h), &png_chunk(b"iCCP", &iccp));
-    let from_png = check_fast(&png, Settings::default());
+    let from_png = compress_webp(&png, &Settings::default()).unwrap();
     assert!(from_png.png.is_some() && from_png.score >= from_png.target);
     assert_eq!(riff_chunks(&from_png.webp)[1], (*b"ICCP", profile.to_vec()));
     let decoded = webp::decode(&from_png.webp).unwrap();
     assert!((search::score(&pixels, &decoded.pixels, w, h).unwrap() - from_png.score).abs() < 1e-6);
 
     pixels[1].a = 125;
-    let alpha = check_fast(&codec::encode_rgba(&pixels, w, h), Settings::default());
+    let alpha = compress_webp(&codec::encode_rgba(&pixels, w, h), &Settings::default()).unwrap();
     assert!(alpha.png.is_some());
     assert_eq!(webp::decode(&alpha.webp).unwrap().pixels[1].a, 125);
     pixels.fill(RGBA::new(85, 170, 240, 255));
-    let flat = check_fast(&codec::encode_rgba(&pixels, w, h), Settings::default());
+    let flat = compress_webp(&codec::encode_rgba(&pixels, w, h), &Settings::default()).unwrap();
     assert!(flat.png.is_some());
     assert_eq!(flat.mode, "lossless");
 }
 
 #[test]
-fn fast_webp_matches_full_with_custom_settings_and_preview() {
+fn webp_supports_custom_settings_and_preview() {
     let (w, h) = (701, 501);
     let input = codec::encode_rgba(&gradient(w, h, 3), w, h);
-    let out = check_fast(&input, Settings::default());
+    let out = compress_webp(&input, &Settings::default()).unwrap();
     assert!(out.png.unwrap().report.preview > 1);
     let small = png(&photo(false));
     for reference_quality in [None, Some(64)] {
         let webp = slimdeer::WebpOptions { reference_quality, autofilter: false, slow_lossless_level: Some(7), ..Default::default() };
-        check_fast(&small, Settings { webp, preview_pixels: 0, ..Default::default() });
+        let result = compress_webp(&small, &Settings { webp, preview_pixels: 0, ..Default::default() }).unwrap();
+        assert_eq!(result.reference.map(|r| r.0), reference_quality.map(u32::from));
+        assert_eq!(result.png.unwrap().report.preview, 1);
     }
 }
 

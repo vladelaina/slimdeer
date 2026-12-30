@@ -71,15 +71,14 @@ fn translucent_indexed_scoring_matches_cpu() {
 #[cfg(feature = "webp")]
 #[test]
 #[ignore = "requires OpenCL GPU"]
-fn fast_webp_matches_full_on_gpu() {
+fn webp_preview_is_repeatable_on_gpu() {
     let (w, h) = (701, 501);
-    let mut settings = Settings { device: Device::Gpu, ..Default::default() };
+    let settings = Settings { device: Device::Gpu, ..Default::default() };
     let input = codec::encode_rgba(&pixels(w, h, false), w, h);
-    let full = slimdeer::compress_webp(&input, &settings).unwrap();
-    settings.webp.fast = true;
-    let fast = slimdeer::compress_webp(&input, &settings).unwrap();
-    assert_eq!(full.json(), fast.json());
-    assert_eq!(full.score.to_bits(), fast.score.to_bits());
-    assert!(full.webp == fast.webp);
-    assert!(full.png.unwrap().png == fast.png.unwrap().png);
+    let first = slimdeer::compress_webp(&input, &settings).unwrap();
+    let second = slimdeer::compress_webp(&input, &settings).unwrap();
+    assert_eq!(first.json(), second.json());
+    assert_eq!(first.score.to_bits(), second.score.to_bits());
+    assert!(first.webp == second.webp);
+    assert!(first.png.unwrap().png == second.png.unwrap().png);
 }
