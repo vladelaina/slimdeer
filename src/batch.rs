@@ -7,7 +7,7 @@ pub const MAX_FILES: usize = 3;
 /// Bound compressed data too, including profiles and ancillary chunks.
 pub const MAX_BYTES: usize = 12 * 1024 * 1024;
 
-/// Accept bounded JPEGs and still PNGs. A failed header check sends the
+/// Accept bounded JPEGs, still WebPs and still PNGs. A failed header check sends the
 /// input to the ordinary sequential decoder for its normal diagnostics.
 pub fn eligible(input: &[u8]) -> bool {
     if input.len() > MAX_BYTES {
@@ -16,6 +16,10 @@ pub fn eligible(input: &[u8]) -> bool {
     #[cfg(feature = "jpeg")]
     if crate::jpeg::is_jpeg(input) {
         return crate::jpeg::dimensions(input).is_some_and(|(w, h)| small(w, h));
+    }
+    #[cfg(feature = "webp")]
+    if crate::webp::is_webp(input) {
+        return libwebp::still_dimensions(input).is_some_and(|(w, h)| small(w, h));
     }
     if input.len() < 33 || !input.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
         return false;
@@ -72,5 +76,17 @@ mod tests {
         let frame = large.windows(2).position(|pair| pair == [255, 194] || pair == [255, 192]).unwrap();
         large[frame + 5..frame + 9].copy_from_slice(&[0x04, 0x00, 0x04, 0x00]);
         assert!(!eligible(&large));
+    }
+
+    #[cfg(feature = "webp")]
+    #[test]
+    fn still_webp_headers_must_fit_before_grouping() {
+        let small = libwebp::encode_lossless(&[255; 32 * 16 * 4], 32, 16, 3).unwrap();
+        assert!(eligible(&small));
+        assert!(!eligible(&small[..16]));
+        let large = libwebp::encode_lossless(&vec![255; 1001 * 1000 * 4], 1001, 1000, 0).unwrap();
+        assert!(!eligible(&large));
+        let animated = b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0\x10\0\0\x10\0\0";
+        assert!(!eligible(animated));
     }
 }

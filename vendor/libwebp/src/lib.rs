@@ -103,8 +103,17 @@ extern "C" {
     fn slimdeer_webp_source_encode(source: *const c_void, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
     fn slimdeer_webp_source_free(source: *mut c_void);
     fn slimdeer_webp_encode(rgba: *const u8, width: c_int, height: c_int, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
+    fn slimdeer_webp_still_size(data: *const u8, size: usize, width: *mut c_int, height: *mut c_int) -> c_int;
     fn slimdeer_webp_decode(data: *const u8, size: usize, width: *mut c_int, height: *mut c_int) -> *mut u8;
     fn slimdeer_webp_free(pointer: *mut c_void);
+}
+
+/// Header dimensions for scheduling still WebPs. The decoder validates the full file.
+pub fn still_dimensions(webp: &[u8]) -> Option<(usize, usize)> {
+    let (mut width, mut height) = (0, 0);
+    // SAFETY: libwebp reads at most the slice and writes two local integers.
+    let ok = unsafe { slimdeer_webp_still_size(webp.as_ptr(), webp.len(), &mut width, &mut height) };
+    (ok != 0).then_some((width as usize, height as usize))
 }
 
 /// RGBA (`width` * 4 bytes a row) as lossy WebP: VP8, and a separate alpha plane if any pixel is

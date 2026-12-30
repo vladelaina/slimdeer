@@ -83,6 +83,116 @@ fn flat_images_stay_lossless() {
     assert_eq!(webp::decode(&out.webp).unwrap().pixels, flat());
 }
 
+fn gradient(w: usize, h: usize, amplitude: i16) -> Vec<RGBA> {
+    let mut seed = 11u32;
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let light = (x as i32 % 200 - 100).unsigned_abs() as u8 * 2;
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let noise = ((seed >> 16) % (2 * amplitude + 1) as u32) as i16 - amplitude;
+            let shade = |v: u8| (v as i16 + noise).clamp(0, 255) as u8;
+            RGBA::new(shade(light), shade(y as u8), shade(((x + y) / 2) as u8), 255)
+        })
+        .collect()
+}
+
+#[test]
+fn fast_webp_preserves_full_search_results_on_gradients_and_weak_probes() {
+    let (w, h) = (320, 192);
+    let settings = Settings { webp: slimdeer::WebpOptions { fast: true, ..Default::default() }, ..Default::default() };
+    for amplitude in [0, 6] {
+        let input = codec::encode_rgba(&gradient(w, h, amplitude), w, h);
+        let fast = compress_webp(&input, &settings).unwrap();
+        let full = compress_webp(&input, &Settings::default()).unwrap();
+        assert!(fast.png.is_some());
+        assert_eq!((fast.score, fast.target), (full.score, full.target));
+        assert_eq!(fast.webp, full.webp);
+        if amplitude == 0 {
+            assert_eq!(fast.score, 100.0);
+        } else {
+            assert!(fast.reference.unwrap().1 < 70.0);
+        }
+    }
+}
+
+#[test]
+fn fast_webp_searches_above_the_reference_quality_when_needed() {
+    let (w, h) = (320, 192);
+    let input = codec::encode_rgba(&gradient(w, h, 4), w, h);
+    let settings = Settings { webp: slimdeer::WebpOptions { fast: true, ..Default::default() }, ..Default::default() };
+    let full = compress_webp(&input, &Settings::default()).unwrap();
+    let fast = compress_webp(&input, &settings).unwrap();
+    assert!(fast.png.is_none());
+    assert_eq!(fast.quality, Some(71));
+    assert_eq!((fast.score, fast.target), (full.score, full.target));
+    assert_eq!(fast.webp, full.webp);
+}
+
+#[test]
+fn fast_webp_keeps_the_palette_for_noisy_repeating_colors() {
+    let (w, h) = (384, 256);
+    let settings = Settings { webp: slimdeer::WebpOptions { fast: true, ..Default::default() }, ..Default::default() };
+    for (side, step, colors, base, delta) in [(3, 3, 12, 20, 19), (6, 7, 13, 30, 16), (9, 7, 13, 30, 15)] {
+        let mut seed = 42u32;
+        let mut noisy = |v: u8| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            v + ((seed >> 16) % 9) as u8 - 4
+        };
+        let pixels: Vec<_> = (0..w * h)
+            .map(|i| {
+                let value = base + delta * ((i % w / side + i / w / side * step) % colors) as u8;
+                RGBA::new(noisy(value), noisy(value), noisy(value), 255)
+            })
+            .collect();
+        let input = codec::encode_rgba(&pixels, w, h);
+        let full = compress_webp(&input, &Settings::default()).unwrap();
+        let fast = compress_webp(&input, &settings).unwrap();
+        assert_eq!(full.mode, "lossless");
+        assert!(full.reference.unwrap().1 >= 70.0);
+        assert!(fast.png.is_some());
+        assert_eq!((fast.score, fast.target), (full.score, full.target));
+        assert_eq!(fast.webp, full.webp);
+    }
+}
+
+#[test]
+fn fast_webp_uses_the_probe_only_for_detailed_opaque_automatic_images() {
+    use rgb::ComponentBytes;
+    let (w, h) = (320, 192);
+    let mut pixels = gradient(w, h, 3);
+    let settings = Settings { webp: slimdeer::WebpOptions { fast: true, ..Default::default() }, ..Default::default() };
+    let input = libwebp::encode_lossless(pixels.as_bytes(), w, h, 3).unwrap();
+    let out = compress_webp(&input, &settings).unwrap();
+    assert!(out.png.is_none() && out.reference.is_none() && out.lossless_bytes.is_none() && out.lossless_level.is_none());
+    let full = compress_webp(&input, &Settings::default()).unwrap();
+    assert_eq!((out.score, out.target), (full.score, full.target));
+    assert_eq!(out.webp, full.webp);
+    assert!(out.target >= 70.0 && out.score >= out.target && out.webp.len() <= input.len());
+    assert!(out.json().contains("\"png\": null"));
+    let strict = compress_webp(&input, &Settings { target: Some(100.), ..settings.clone() }).unwrap();
+    assert!(strict.png.is_some());
+    assert_eq!(strict.webp, input);
+
+    let profile = b"example ICC";
+    let iccp = [&b"P3\0\0"[..], &miniz_oxide::deflate::compress_to_vec_zlib(profile, 6)].concat();
+    let png = codec::with_chunks(&codec::encode_rgba(&pixels, w, h), &png_chunk(b"iCCP", &iccp));
+    let from_png = compress_webp(&png, &settings).unwrap();
+    assert!(from_png.png.is_none() && from_png.score >= from_png.target);
+    assert_eq!(riff_chunks(&from_png.webp)[1], (*b"ICCP", profile.to_vec()));
+    let decoded = webp::decode(&from_png.webp).unwrap();
+    assert!((search::score(&pixels, &decoded.pixels, w, h).unwrap() - from_png.score).abs() < 1e-6);
+
+    pixels[1].a = 125;
+    let alpha = compress_webp(&codec::encode_rgba(&pixels, w, h), &settings).unwrap();
+    assert!(alpha.png.is_some());
+    assert_eq!(webp::decode(&alpha.webp).unwrap().pixels[1].a, 125);
+    pixels.fill(RGBA::new(85, 170, 240, 255));
+    let flat = compress_webp(&codec::encode_rgba(&pixels, w, h), &settings).unwrap();
+    assert!(flat.png.is_some());
+    assert_eq!(flat.mode, "lossless");
+}
+
 #[test]
 fn automatic_quality_follows_tinypngs_webp() {
     // lossy at quality 70 beats the palette on this image: its score becomes the target

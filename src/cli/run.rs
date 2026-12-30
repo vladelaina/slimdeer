@@ -24,8 +24,9 @@ impl Command {
     /// Runs it; the exit code.
     pub fn run(&self) -> i32 {
         if self.settings.device == slimdeer::Device::Gpu {
+            let start = Instant::now();
             match self.settings.device.name() {
-                Ok(name) if self.verbose => eprintln!("slimdeer: GPU processing on {name} (OpenCL)"),
+                Ok(name) if self.verbose => eprintln!("slimdeer: GPU processing on {name} (OpenCL, initialized in {:.3} s)", start.elapsed().as_secs_f64()),
                 Ok(_) => {}
                 Err(e) => {
                     eprintln!("slimdeer: {e}. Use --device cpu to run on the CPU.");

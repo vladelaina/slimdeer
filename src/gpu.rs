@@ -75,7 +75,8 @@ struct Engine {
 // buffers hold at most the current level, even for translucent images.
 struct Scratch {
     capacity: usize,
-    rgba: Buffer<u8>,
+    pixels: Buffer<u8>,
+    palette: Buffer<u8>,
     linear: [Buffer<f32>; 2],
     candidate: Planes,
     tmp: Buffer<f32>,
@@ -102,7 +103,8 @@ impl Scratch {
     fn new(ctx: &Context, n: usize) -> Result<Self, Error> {
         Ok(Self {
             capacity: n,
-            rgba: alloc(ctx, 4 * n)?,
+            pixels: alloc(ctx, 4 * n)?,
+            palette: alloc(ctx, 4 * 256)?,
             linear: [alloc(ctx, 4 * n)?, alloc(ctx, 4 * n.div_ceil(2))?],
             candidate: Planes::new(ctx, n, false)?,
             tmp: alloc(ctx, 9 * n)?,
@@ -136,7 +138,7 @@ impl Reference {
         let n = w.checked_mul(h).filter(|&n| n <= (i32::MAX as usize) / 9).ok_or("image too large for GPU scoring")?;
         let mut engine = runtime()?.queue.lock().map_err(|_| "GPU queue unavailable")?;
         let mut stacks = Vec::new();
-        engine.upload(n, bytes)?;
+        engine.upload(n, bytes, None)?;
         for bg in 0..if opaque { 1 } else { 2 } {
             let (mut sw, mut sh) = (w, h);
             let mut levels = Vec::new();
@@ -149,20 +151,23 @@ impl Reference {
                 }
                 (sw, sh) = (sw.div_ceil(2), sh.div_ceil(2));
             }
-            engine.pyramid(&levels, width, height, bg, true)?;
+            engine.pyramid(&levels, width, height, bg, true, false)?;
             stacks.push(levels);
         }
         Ok(Self { width, height, stacks })
     }
 
-    pub(super) fn compare(&self, bytes: &[u8], opaque: bool) -> Result<f64, Error> {
+    pub(super) fn compare(&self, bytes: &[u8], opaque: bool, palette: Option<&[u8]>) -> Result<f64, Error> {
+        if bytes.len() != self.width * self.height * if palette.is_some() { 1 } else { 4 } {
+            return Err("images differ in size".into());
+        }
         let mut engine = runtime()?.queue.lock().map_err(|_| "GPU queue unavailable")?;
         let n = self.width.max(8) * self.height.max(8);
-        engine.upload(n, bytes)?;
+        engine.upload(n, bytes, palette)?;
         let mut worst = f64::INFINITY;
         for bg in 0..if opaque && self.stacks.len() == 1 { 1 } else { 2 } {
             let levels = &self.stacks[bg % self.stacks.len()];
-            engine.pyramid(levels, self.width, self.height, bg as i32, false)?;
+            engine.pyramid(levels, self.width, self.height, bg as i32, false, palette.is_some())?;
             let value = engine.read_score(levels)?;
             if !value.is_finite() {
                 return Err("invalid GPU score".into());
@@ -247,20 +252,24 @@ impl Engine {
         })
     }
 
-    fn upload(&mut self, n: usize, bytes: &[u8]) -> Result<(), Error> {
+    fn upload(&mut self, n: usize, bytes: &[u8], palette: Option<&[u8]>) -> Result<(), Error> {
         if self.scratch.as_ref().is_none_or(|s| s.capacity < n) {
             self.scratch = None;
             self.scratch = Some(Scratch::new(&self.context, n)?);
         }
         let scratch = self.scratch.as_mut().unwrap();
-        // SAFETY: one RGBA per unpadded pixel, blocking for the slice's lifetime.
+        // SAFETY: one RGBA or index per unpadded pixel, at most 256 RGBA
+        // entries. Both writes complete before returning the borrowed slices.
         unsafe {
-            self.queue.enqueue_write_buffer(&mut scratch.rgba, CL_BLOCKING, 0, bytes, &[])?;
+            self.queue.enqueue_write_buffer(&mut scratch.pixels, CL_BLOCKING, 0, bytes, &[])?;
+            if let Some(colors) = palette {
+                self.queue.enqueue_write_buffer(&mut scratch.palette, CL_BLOCKING, 0, colors, &[])?;
+            }
         }
         Ok(())
     }
 
-    fn pyramid(&self, levels: &[Level], width: usize, height: usize, bg: i32, reference: bool) -> Result<(), Error> {
+    fn pyramid(&self, levels: &[Level], width: usize, height: usize, bg: i32, reference: bool, indexed: bool) -> Result<(), Error> {
         let s = self.scratch.as_ref().unwrap();
         let (mut pw, mut ph) = (width as i32, height as i32);
         let mut offset = 0;
@@ -275,7 +284,9 @@ impl Engine {
                 self.convert,
                 n.next_multiple_of(BLOCK),
                 BLOCK,
-                s.rgba.get(),
+                s.pixels.get(),
+                s.palette.get(),
+                indexed as i32,
                 self.lut.get(),
                 s.linear[(i + 1) % 2].get(),
                 s.linear[i % 2].get(),
@@ -372,8 +383,8 @@ impl Engine {
 pub(super) struct Assignments {
     entries: Buffer<f32>,
     centers: Buffer<f32>,
-    picks: Buffer<u16>,
-    results: Vec<u16>,
+    picks: Buffer<u8>,
+    count: usize,
 }
 
 fn opaque_color(c: &crate::color::Color) -> [f32; 4] {
@@ -389,13 +400,14 @@ impl Assignments {
         unsafe {
             engine.queue.enqueue_write_buffer(&mut entries, CL_BLOCKING, 0, data.as_flattened(), &[])?;
         }
-        Ok(Self { entries, centers: alloc(&engine.context, 4 * 256)?, picks: alloc(&engine.context, data.len())?, results: vec![0; data.len()] })
+        Ok(Self { entries, centers: alloc(&engine.context, 4 * 256)?, picks: alloc(&engine.context, data.len())?, count: data.len() })
     }
 
-    pub(super) fn pick(&mut self, centers: &[crate::color::Color]) -> Result<&[u16], Error> {
+    pub(super) fn pick(&mut self, centers: &[crate::color::Color], results: &mut [u8]) -> Result<(), Error> {
+        assert_eq!(self.count, results.len());
         let data: Vec<_> = centers.iter().map(opaque_color).collect();
         let engine = runtime()?.queue.lock().map_err(|_| "GPU queue unavailable")?;
-        let n = self.results.len();
+        let n = self.count;
         // SAFETY: at most 256 centers. The read and write both block, and
         // the kernel only uses entries and indices below n.
         unsafe {
@@ -413,8 +425,8 @@ impl Assignments {
             data.len() as i32
         );
         unsafe {
-            engine.queue.enqueue_read_buffer(&self.picks, CL_BLOCKING, 0, &mut self.results, &[])?;
+            engine.queue.enqueue_read_buffer(&self.picks, CL_BLOCKING, 0, results, &[])?;
         }
-        Ok(&self.results)
+        Ok(())
     }
 }

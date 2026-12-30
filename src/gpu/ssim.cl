@@ -5,9 +5,10 @@
 
 // Opaque k-means assignment. Keep both backgrounds' three additions,
 // matching color::Nearest. A tied minimum goes back to the CPU so it can
-// apply the previous iteration's hint and its exact search order.
+// apply the previous iteration's hint and its exact search order. Index
+// 255 doubles as this marker, so a 256th winner is also checked on CPU.
 kernel void assign_colors(global const float4 *entries, constant const float4 *centers,
-                          global ushort *picks, int count, int colors) {
+                          global uchar *picks, int count, int colors) {
     int i = get_global_id(0);
     if (i >= count) return;
     float3 p = entries[i].xyz;
@@ -17,7 +18,7 @@ kernel void assign_colors(global const float4 *entries, constant const float4 *c
         float3 delta = p - centers[j].xyz;
         float3 d = delta * delta;
         float distance = (d.x + d.y + d.z + d.x + d.y + d.z) * 0.5f;
-        index = distance < best ? j : (distance == best ? 256 : index);
+        index = distance < best ? j : (distance == best ? 255 : index);
         best = min(best, distance);
     }
     picks[i] = index;
@@ -51,10 +52,11 @@ int mirror(int i, int n) {
     return min(i, period - i);
 }
 
-// First level reads RGBA with an alpha/background lookup. Further levels
+// First level reads RGBA or indices with an alpha/background lookup. Further levels
 // box-filter linear RGB before XYB conversion. XYB planes are column-major
 // so adjacent work items in horizontal() read adjacent rows.
-kernel void convert_level(global const uchar4 *rgba, global const float *lut,
+kernel void convert_level(global const uchar *pixels, global const uchar4 *palette, int indexed,
+                          global const float *lut,
                           global const float4 *prev, global float4 *linear,
                           global float *xyb, int w, int h, int pw, int ph, int bg) {
     int i = get_global_id(0);
@@ -62,7 +64,8 @@ kernel void convert_level(global const uchar4 *rgba, global const float *lut,
     int x = i % w, y = i / w;
     float3 rgb;
     if (bg >= 0) {
-        uchar4 p = rgba[mirror(y, ph) * pw + mirror(x, pw)];
+        int pos = mirror(y, ph) * pw + mirror(x, pw);
+        uchar4 p = indexed ? palette[pixels[pos]] : vload4(pos, pixels);
         lut += bg * 65536 + (int)p.w * 256;
         rgb = (float3)(lut[p.x], lut[p.y], lut[p.z]);
     } else {

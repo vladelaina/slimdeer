@@ -154,6 +154,19 @@ void slimdeer_webp_source_free(WebPPicture* source) {
   WebPFree(source);
 }
 
+// Read the same bitstream header as the decoder, without allocating pixels.
+int slimdeer_webp_still_size(const uint8_t* data, size_t size, int* width,
+                             int* height) {
+  WebPBitstreamFeatures features;
+  if (WebPGetFeatures(data, size, &features) != VP8_STATUS_OK ||
+      features.has_animation) {
+    return 0;
+  }
+  *width = features.width;
+  *height = features.height;
+  return 1;
+}
+
 // A WebP file as RGBA (width * 4 bytes a row, fancy upsampling as browsers decode it), to free with
 // slimdeer_webp_free; NULL if it can't be decoded.
 uint8_t* slimdeer_webp_decode(const uint8_t* data, size_t size, int* width,

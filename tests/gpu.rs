@@ -56,3 +56,14 @@ fn opaque_palette_search_matches_cpu() {
     assert!((cpu.report.score - gpu.report.score).abs() < 1e-6);
     assert!(cpu.png == gpu.png);
 }
+
+#[test]
+#[ignore = "requires OpenCL GPU"]
+fn translucent_indexed_scoring_matches_cpu() {
+    let (w, h) = (271, 87);
+    let input = codec::encode_rgba(&pixels(w, h, true), w, h);
+    let cpu = compress(&input, &Settings::default()).unwrap();
+    let gpu = compress(&input, &Settings { device: Device::Gpu, ..Default::default() }).unwrap();
+    assert!((cpu.report.score - gpu.report.score).abs() < 1e-6);
+    assert!(cpu.png == gpu.png);
+}

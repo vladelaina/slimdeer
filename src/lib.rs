@@ -108,6 +108,9 @@ impl Default for Settings {
 /// compress_webp's encoder settings (webp.rs).
 #[derive(Clone, Copy, Debug)]
 pub struct WebpOptions {
+    /// With automatic quality, skip the palette search on detailed opaque images.
+    /// This heuristic can change the chosen file and target. Off by default.
+    pub fast: bool,
     /// A slower lossless level (cwebp -z 7-9) to try where the lossless file may win, besides
     /// webp.rs's FAST_LEVELS: none by default, as level 9 saves about 2% for 20 times the time.
     pub slow_lossless_level: Option<u8>,
@@ -133,6 +136,7 @@ pub struct WebpOptions {
 impl Default for WebpOptions {
     fn default() -> Self {
         WebpOptions {
+            fast: false,
             slow_lossless_level: None,
             method: 6,
             sharp_yuv: true,

@@ -327,6 +327,12 @@ impl Scorer {
 
     fn compare_palette(&self, palette: &[RGBA], indices: &[u8]) -> Result<f64, BoxError> {
         let opaque = is_opaque(palette);
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        if let Reference::Gpu(gpu) = self.reference.as_ref() {
+            if self.factor == 1 {
+                return gpu.compare(indices, opaque, Some(palette.as_bytes()));
+            }
+        }
         if let Some(reference) = self.direct_rgb().filter(|_| opaque) {
             return Ok(reference.compare_rgbx8(palette.as_bytes(), Some(indices), &ssim_config())?);
         }
@@ -342,7 +348,7 @@ impl Scorer {
         let reference = match self.reference.as_ref() {
             Reference::Cpu(reference) => reference,
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-            Reference::Gpu(gpu) => return gpu.compare(&enlarged_bytes(distorted, self.w, self.h, self.factor), opaque),
+            Reference::Gpu(gpu) => return gpu.compare(&enlarged_bytes(distorted, self.w, self.h, self.factor), opaque, None),
         };
         if let Some(direct) = self.direct_rgb().filter(|_| opaque) {
             return Ok(direct.compare_rgbx8(distorted.as_bytes(), None, &ssim_config())?);
@@ -955,12 +961,8 @@ impl<'p> Search<'p> {
         let t = self.tick();
         let repeats = |f: usize| f > 0 && source(f) == source(f - 1) && indices[f * n..(f + 1) * n] == indices[(f - 1) * n..f * n];
         let distinct: Vec<usize> = (0..self.frames).filter(|&f| !repeats(f)).collect();
-        let opaque = is_opaque(palette);
         let references = &self.frame_references;
-        let score = |&f: &usize| {
-            let remapped: Vec<RGBA> = indices[f * n..(f + 1) * n].iter().map(|&i| palette[i as usize]).collect();
-            references[f].compare(&remapped, opaque).map_err(|e| e.to_string())
-        };
+        let score = |&f: &usize| references[f].compare_palette(palette, &indices[f * n..(f + 1) * n]).map_err(|e| e.to_string());
         let at_once = (PARALLEL_SCORED_PIXELS / (w * h)).max(1);
         let scores: Vec<Result<f64, String>> = distinct.chunks(at_once).flat_map(|frames| par::map(frames, score)).collect();
         self.profile.score += self.tick() - t;

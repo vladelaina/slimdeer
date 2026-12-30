@@ -78,20 +78,27 @@ fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: us
     #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
     let _ = device;
     for it in 0..iterations {
-        let nearest = Nearest::new(centers);
+        let mut nearest = None;
         // The nearest centers, in slices much finer than par::CHUNK: an image's colors are often
         // only one or two chunks, which left most threads idle. The sums below still add up in
         // CHUNK-sized parts and color order, so the centers come out the same.
         let use_hint = it > 0 || previous.is_some();
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-        let indices = gpu.as_mut().map(|g| g.pick(centers)).transpose()?;
+        let accelerated = gpu.as_mut().map(|g| g.pick(centers, &mut picks)).transpose()?.is_some();
         #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
-        let indices: Option<&[u16]> = None;
-        if let Some(indices) = indices {
-            for (i, &index) in indices.iter().enumerate() {
-                picks[i] = u8::try_from(index).unwrap_or_else(|_| nearest.find_opaque(&entries[i].0, use_hint.then_some(assigned[i])).0);
+        let accelerated = false;
+        if accelerated {
+            // Index 255 can mean a tie, or the last of 256 centers. All
+            // other indices already have a unique winner. Keep the CPU's
+            // exact tie order without building its index on every round.
+            for (i, pick) in picks.iter_mut().enumerate() {
+                if *pick == u8::MAX {
+                    let search = nearest.get_or_insert_with(|| Nearest::new(centers));
+                    *pick = search.find_opaque(&entries[i].0, use_hint.then_some(assigned[i])).0;
+                }
             }
         } else {
+            let nearest = nearest.insert(Nearest::new(centers));
             par::fill(&mut picks, PICK_SLICE, |offset, slice| {
                 for (((c, _), pick), &last) in entries[offset..].iter().zip(slice).zip(&assigned[offset..]) {
                     let hint = use_hint.then_some(last);
@@ -103,7 +110,7 @@ fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: us
             let mut sums = vec![([0f64; DIM], 0f64); centers.len()];
             for (e, (c, w)) in chunk.iter().enumerate() {
                 let s = &mut sums[picks[offset + e] as usize];
-                for k in 0..DIM {
+                for k in 0..if opaque { 3 } else { DIM } {
                     s.0[k] += *w as f64 * c[k] as f64;
                 }
                 s.1 += *w as f64;
@@ -121,17 +128,22 @@ fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: us
             }
         }
         let empty: Vec<usize> = (fixed..centers.len()).filter(|&i| sums[i].1 == 0.0).collect();
-        for i in fixed..centers.len() {
-            let (s, total) = sums[i];
-            if total > 0.0 {
-                centers[i] = s.map(|v| (v / total) as f32);
-            }
-        }
         if !empty.is_empty() {
+            // Distances use the previous centers, before updating any of them.
+            let nearest = nearest.get_or_insert_with(|| Nearest::new(centers));
             let mut errors: Vec<(f32, usize)> = entries.iter().enumerate().map(|(e, (c, w))| (w * distance(c, nearest.color(assigned[e])), e)).collect();
             errors.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             for (i, (_, e)) in empty.into_iter().zip(errors) {
                 centers[i] = entries[e].0;
+            }
+        }
+        for i in fixed..centers.len() {
+            let (s, total) = sums[i];
+            if total > 0.0 {
+                centers[i] = s.map(|v| (v / total) as f32);
+                if opaque {
+                    centers[i].copy_within(..3, 3);
+                }
             }
         }
     }
