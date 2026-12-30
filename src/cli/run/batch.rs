@@ -1,6 +1,6 @@
 //! Keep file I/O, name checks and diagnostics in input order. Only the
 //! compression of independent in-memory image buffers runs concurrently.
-use super::{destination, encode, fs, is_jpeg, plain, Command, Error, Files, Format, Input, Instant};
+use super::{destination, encode, fs, plain, Command, Error, Files, Format, Input, Instant};
 use slimdeer::batch;
 use std::io::{self, Read};
 
@@ -73,10 +73,9 @@ impl Command {
         }
         let buffers: Vec<_> = queued.iter().map(|job| job.bytes.as_slice()).collect();
         let results = batch::map(&buffers, |bytes| {
-            let jpeg = is_jpeg(bytes);
-            let own = Format::own(jpeg);
+            let own = Format::detect(bytes).expect("batch::eligible checked the image header");
             let format = self.format.unwrap_or(own);
-            (format, format == own, encode(bytes, jpeg, format, &self.settings).map_err(|e| e.to_string()))
+            (format, format == own, encode(bytes, own, format, &self.settings).map_err(|e| e.to_string()))
         });
         let mut errors = false;
         for (job, (format, own, encoded)) in queued.drain(..).zip(results) {

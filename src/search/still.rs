@@ -4,14 +4,14 @@ use crate::codec::{encode_candidate, encode_palette};
 
 #[cfg(feature = "webp")]
 pub(crate) struct WebpSearch<'a> {
-    input: &'a [u8],
+    input: Option<&'a [u8]>,
     bitmap: &'a crate::codec::Bitmap,
     full: Option<Search<'a>>,
 }
 
 #[cfg(feature = "webp")]
 impl<'a> WebpSearch<'a> {
-    pub fn new(input: &'a [u8], bitmap: &'a crate::codec::Bitmap, options: &Settings) -> Result<Self, BoxError> {
+    pub fn new(input: Option<&'a [u8]>, bitmap: &'a crate::codec::Bitmap, options: &Settings) -> Result<Self, BoxError> {
         let (w, h) = (bitmap.width, bitmap.height);
         let mut full = None;
         // A preview has its own pixel grid and target-dependent ranking. Keep
@@ -68,7 +68,7 @@ impl Search<'_> {
     pub(super) fn ensure_reference(&mut self) -> Result<(), BoxError> {
         if self.reference.is_none() {
             let t = self.tick();
-            self.reference = Some(Scorer::new(self.pixels, self.w, self.h)?);
+            self.reference = Some(Scorer::on_device(self.pixels, self.w, self.h, self.device)?);
             self.profile.reference += self.tick() - t;
         }
         Ok(())
@@ -152,20 +152,25 @@ mod tests {
         let (w, h) = (317, 189);
         let source = pixels(w, h);
         let scorer = Scorer::new(&source, w, h).unwrap();
+        let reference = match scorer.reference.as_ref() {
+            super::super::Reference::Cpu(r) => r,
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            _ => unreachable!(),
+        };
         let config = super::super::ssim_config();
         let invalid = vec![7u8; w * h];
-        assert!(scorer.reference.compare_rgbx8(source[..7].as_bytes(), Some(&invalid), &config).is_err());
+        assert!(reference.compare_rgbx8(source[..7].as_bytes(), Some(&invalid), &config).is_err());
         for count in [7, 256] {
             let palette = &source[..count];
             let ids: Vec<_> = (0..w * h).map(|i| (i % count) as u8).collect();
             let expanded: Vec<_> = ids.iter().map(|&i| palette[i as usize]).collect();
             let input = super::super::slice(expanded.as_bytes(), w, h, true).unwrap();
-            let expected = scorer.reference.compare_with_config(&input, &config).unwrap().to_bits();
+            let expected = reference.compare_with_config(&input, &config).unwrap().to_bits();
             assert_eq!(scorer.compare_palette(palette, &ids).unwrap().to_bits(), expected);
             assert_eq!(scorer.score(&expanded).unwrap().to_bits(), expected);
         }
-        assert!(scorer.reference.compare_rgbx8(&[0; 4], Some(&vec![1; w * h]), &config).is_err());
-        assert!(scorer.reference.compare_rgbx8(&[0; 4], None, &config).is_err());
+        assert!(reference.compare_rgbx8(&[0; 4], Some(&vec![1; w * h]), &config).is_err());
+        assert!(reference.compare_rgbx8(&[0; 4], None, &config).is_err());
     }
 
     #[test]
@@ -185,6 +190,11 @@ mod tests {
         let (w, h) = (173, 131);
         let source = pixels(w, h);
         let scorer = Scorer::new(&source, w, h).unwrap();
+        let reference = match scorer.reference.as_ref() {
+            super::super::Reference::Cpu(r) => r,
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            _ => unreachable!(),
+        };
         assert_eq!(scorer.factor, 2);
         let mut distorted = source;
         for p in &mut distorted {
@@ -193,7 +203,7 @@ mod tests {
         let doubled: Vec<_> = (0..h * 2).flat_map(|y| (0..w * 2).map(move |x| (y / 2) * w + x / 2)).map(|i| distorted[i]).collect();
         use rgb::ComponentBytes;
         let input = super::super::slice(doubled.as_bytes(), w * 2, h * 2, true).unwrap();
-        let expected = scorer.reference.compare_with_config(&input, &super::super::ssim_config()).unwrap();
+        let expected = reference.compare_with_config(&input, &super::super::ssim_config()).unwrap();
         assert_eq!(scorer.score(&distorted).unwrap().to_bits(), expected.to_bits());
     }
 
@@ -203,7 +213,7 @@ mod tests {
         let input = crate::codec::encode_rgba(&pixels(71, 53), 71, 53);
         let bitmap = crate::codec::decode(&input).unwrap();
         let options = Settings::default();
-        let mut shared = WebpSearch::new(&input, &bitmap, &options).unwrap();
+        let mut shared = WebpSearch::new(Some(&input), &bitmap, &options).unwrap();
         let first = shared.compress(&options).unwrap();
         let second = Settings { target: Some(first.report.target - 7.0), ..options };
         let reused = shared.compress(&second).unwrap();

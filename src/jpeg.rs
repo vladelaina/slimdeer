@@ -158,7 +158,7 @@ pub fn compress_jpeg(input: &[u8], settings: &Settings) -> Result<CompressedJpeg
     let photo = decode(input)?;
     let (w, h) = (photo.width, photo.height);
     let encoder = search::Encoder::new(&photo);
-    let (scorer, first) = encoder.prepare()?;
+    let (scorer, first) = encoder.prepare(settings.device)?;
     let target = match settings.target {
         Some(target) => target,
         None => auto_target(w, h),

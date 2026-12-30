@@ -23,6 +23,8 @@ pub mod avif;
 pub mod batch;
 pub mod codec;
 mod color;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+mod gpu;
 #[cfg(feature = "jpeg")]
 pub mod jpeg;
 mod palette;
@@ -53,8 +55,30 @@ pub const PREVIEW_PIXELS: usize = 350_000;
 /// the search's file.
 const EXACT_SLACK: f64 = 0.15;
 
+/// Device for SSIMULACRA2 and large opaque k-means assignments. Codecs use the CPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Device {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+impl Device {
+    /// Initialize the requested backend and report the device selected. Never silently switch to CPU.
+    pub fn name(self) -> Result<&'static str, Error> {
+        match self {
+            Self::Cpu => Ok("CPU"),
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            Self::Gpu => crate::gpu::name(),
+            #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+            Self::Gpu => Err("GPU scoring needs a native build with the gpu feature".into()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Settings {
+    pub device: Device,
     /// SSIMULACRA2 score to reach; None picks one per image, as TinyPNG would (search.rs).
     pub target: Option<f64>,
     /// The remapping variants tried at each palette size (search::DEFAULT_VARIANTS).
@@ -70,7 +94,14 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { target: None, variants: DEFAULT_VARIANTS.to_vec(), preview_pixels: PREVIEW_PIXELS, clock: None, webp: WebpOptions::default() }
+        Settings {
+            device: Device::Cpu,
+            target: None,
+            variants: DEFAULT_VARIANTS.to_vec(),
+            preview_pixels: PREVIEW_PIXELS,
+            clock: None,
+            webp: WebpOptions::default(),
+        }
     }
 }
 
@@ -138,26 +169,26 @@ pub fn compress(input: &[u8], settings: &Settings) -> Result<Compressed, Error> 
         let animation = apng::decode(input)?;
         let (w, h, timing) = (animation.width, animation.height, &animation.timing);
         let (searched, report) = search::run_animation(&animation.pixels, w, h, animation.frames, timing, settings)?;
-        return finish(input, &searched, report, &animation.pixels, settings, |palette, indices| apng::encode(palette, indices, w, h, timing));
+        return finish(Some(input), &searched, report, &animation.pixels, settings, |palette, indices| apng::encode(palette, indices, w, h, timing));
     }
-    compress_decoded(input, &codec::decode(input)?, settings)
+    compress_decoded(Some(input), &codec::decode(input)?, settings)
 }
 
-/// `compress` of a still image already decoded.
-fn compress_decoded(input: &[u8], bitmap: &codec::Bitmap, settings: &Settings) -> Result<Compressed, Error> {
+/// The original PNG is absent when searching the palette of a WebP input.
+fn compress_decoded(input: Option<&[u8]>, bitmap: &codec::Bitmap, settings: &Settings) -> Result<Compressed, Error> {
     let (w, h) = (bitmap.width, bitmap.height);
     let (searched, report) = search::run(&bitmap.pixels, w, h, settings)?;
     finish_still(input, bitmap, &searched, report, settings)
 }
 
-fn finish_still(input: &[u8], bitmap: &codec::Bitmap, searched: &[u8], report: Report, settings: &Settings) -> Result<Compressed, Error> {
+fn finish_still(input: Option<&[u8]>, bitmap: &codec::Bitmap, searched: &[u8], report: Report, settings: &Settings) -> Result<Compressed, Error> {
     finish(input, searched, report, &bitmap.pixels, settings, |palette, indices| codec::encode_palette(palette, indices, bitmap.width, bitmap.height))
 }
 
 /// The search's file optimized, or the fallbacks `compress` describes; `encode` writes `pixels` (an
 /// animation's frames) on a palette, for the lossless one.
 fn finish(
-    input: &[u8],
+    input: Option<&[u8]>,
     searched: &[u8],
     mut report: Report,
     pixels: &[RGBA],
@@ -168,10 +199,10 @@ fn finish(
     let start = tick();
     // every output gets the input's color chunks (the search scored the pixel values as they are, so
     // the same color space applies), before any size comparison
-    let color = codec::color_chunks(input);
+    let color = input.map(codec::color_chunks).unwrap_or_default();
     let mut png = codec::with_chunks(&codec::optimize(searched)?, &color);
     let mut outcome = if report.miss { "miss" } else { "hit" };
-    if png.len() > input.len() {
+    if let Some(input) = input.filter(|src| png.len() > src.len()) {
         // smooth gradients: the palette costs more than the source itself
         png = codec::with_chunks(&codec::optimize(input)?, &color);
         outcome = "lossless";
@@ -189,7 +220,7 @@ fn finish(
         }
     }
     report.profile.optimize += tick() - start;
-    if png.len() >= input.len() {
+    if let Some(input) = input.filter(|src| png.len() >= src.len()) {
         png = input.to_vec();
         outcome = "original";
     }

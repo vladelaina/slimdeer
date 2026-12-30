@@ -198,7 +198,7 @@ pub fn compress_avif(input: &[u8], settings: &Settings) -> Result<CompressedAvif
     let t = tick();
     let (pixels, w, h, color, photo) = decode(input)?;
     let small = w * h <= SMALL_PIXELS;
-    let make_source = || Source::new(&pixels, w, h, color, small);
+    let make_source = || Source::new(&pixels, w, h, color, small, settings.device);
     let auto = || search::auto_target(&pixels, w, h, settings).map(|score| (score - PNG_GAP).max(PHOTO_TARGET));
     let (target, source) = match settings.target {
         Some(t) => (t, make_source()?),
@@ -315,7 +315,7 @@ fn png_color(png: &[u8]) -> Result<Color, Error> {
 }
 
 impl Source {
-    fn new(pixels: &[RGBA], w: usize, h: usize, color: Color, small: bool) -> Result<Self, Error> {
+    fn new(pixels: &[RGBA], w: usize, h: usize, color: Color, small: bool, device: crate::Device) -> Result<Self, Error> {
         let translucent = pixels.iter().any(|p| p.a != 255);
         Ok(Source {
             w,
@@ -325,7 +325,7 @@ impl Source {
             alpha10: translucent.then(|| pixels.iter().map(|p| alpha_at(p.a, 10)).collect()),
             alpha8: (translucent && small).then(|| pixels.iter().map(|p| p.a as u16).collect()),
             color,
-            scorer: Scorer::new(pixels, w, h)?,
+            scorer: Scorer::on_device(pixels, w, h, device)?,
         })
     }
 

@@ -10,7 +10,7 @@ const HELP: &str = "slimdeer: smaller PNG and JPEG files, or WebP and AVIF, that
 
 Usage: slimdeer [OPTIONS] FILE...
 
-Writes each FILE, a PNG or a JPEG, smaller, at a quality picked for it, next to it
+Compresses each PNG, JPEG or still WebP at a quality picked for it, next to it
 as NAME.min.EXT. Says nothing unless something goes wrong.
 
 Examples:
@@ -25,10 +25,11 @@ Examples:
 Options:
   -o, --output FILE    Write the one FILE's output here (- for stdout)
   -d, --dir DIR        Write the outputs into DIR, under the inputs' names
-  -r, --recursive      Take a FILE that is a folder as the PNGs and JPEGs in it and
+  -r, --recursive      Take a folder as the PNGs, JPEGs and still WebPs in it and
                        below it; -d's folder gets the same layout
       --format FORMAT  png, jpeg, webp or avif [default: the input's, or -o's]
                        (a PNG can't become a JPEG, nor a JPEG a PNG)
+      --device DEVICE  Search on cpu (default) or gpu (OpenCL)
       --target T       The SSIMULACRA2 score to keep, 0 to 100: 90 looks lossless,
                        70 is high quality [default: auto, about TinyPNG's, per image]
   -v, --verbose        Say what each file came to, on stderr
@@ -90,6 +91,13 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Command>, Stri
                 let v = value()?;
                 command.format = Some(Format::named(&v).ok_or_else(|| format!("unknown format: {v} (png, jpeg, webp or avif)"))?);
             }
+            "--device" => {
+                settings.device = match value()?.as_str() {
+                    "cpu" => slimdeer::Device::Cpu,
+                    "gpu" => slimdeer::Device::Gpu,
+                    other => return Err(format!("unknown device: {other} (cpu or gpu)")),
+                };
+            }
             "--target" => {
                 let v = value()?;
                 settings.target = match v.as_str() {
@@ -136,6 +144,9 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Command>, Stri
     }
     if (command.score_against.is_some() || command.upscale.is_some()) && files.len() > 1 {
         return Err("--score and --upscale take one file".into());
+    }
+    if command.upscale.is_some() && command.settings.device == slimdeer::Device::Gpu {
+        return Err("--upscale only runs on the CPU".into());
     }
     if command.upscale.is_some() && command.output.is_none() {
         return Err("--upscale needs -o".into());

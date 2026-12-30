@@ -46,7 +46,7 @@ use crate::apng::{self, Timing};
 use crate::codec::{encode_candidate, encode_palette};
 use crate::palette::{self, fits_palette, refine_palette, wu_palette};
 use crate::remap::{prefer_neighbours, remap};
-use crate::{par, Settings, RGBA};
+use crate::{par, Device, Settings, RGBA};
 
 /// Also how close to the target a candidate counts when the target is only just in reach (at 256
 /// colors, or out of full-size checks), so the smallest file wins: the extras are dithered, and
@@ -265,20 +265,46 @@ pub fn score(source: &[RGBA], distorted: &[RGBA], w: usize, h: usize) -> Result<
 /// enlarged, a lean reference for large ones), with its reference built once: WebP's candidates.
 #[derive(Clone)]
 pub struct Scorer {
-    reference: Arc<Ssimulacra2Reference>,
-    opaque: bool,
+    reference: Arc<Reference>,
+    // Only full, opaque CPU references support the direct RGBX paths.
+    full_rgb: bool,
     w: usize,
     h: usize,
     factor: usize,
 }
 
+enum Reference {
+    Cpu(Ssimulacra2Reference),
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    Gpu(crate::gpu::Reference),
+}
+
 impl Scorer {
     pub fn new(source: &[RGBA], w: usize, h: usize) -> Result<Self, BoxError> {
+        Self::on_device(source, w, h, Device::Cpu)
+    }
+
+    pub fn on_device(source: &[RGBA], w: usize, h: usize, device: Device) -> Result<Self, BoxError> {
+        Self::build(source, w, h, device, false)
+    }
+
+    fn build(source: &[RGBA], w: usize, h: usize, device: Device, lean: bool) -> Result<Self, BoxError> {
+        if w == 0 || h == 0 || w.checked_mul(h) != Some(source.len()) {
+            return Err("invalid source dimensions".into());
+        }
         let factor = enlargement(w, h);
         let bytes = enlarged_bytes(source, w, h, factor);
         let opaque = is_opaque(source);
-        let reference = new_reference(&slice(&bytes, w * factor, h * factor, opaque)?)?;
-        Ok(Scorer { reference: Arc::new(reference), opaque, w, h, factor })
+        let (sw, sh) = (w * factor, h * factor);
+        let lean = lean || sw * sh > LEAN_PIXELS;
+        let reference = match device {
+            Device::Cpu => Reference::Cpu(reference_of(&slice(&bytes, sw, sh, opaque)?, lean)?),
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            Device::Gpu => Reference::Gpu(crate::gpu::Reference::new(&bytes, sw, sh, opaque)?),
+            #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+            Device::Gpu => return Err("GPU scoring needs a native build with the gpu feature".into()),
+        };
+        Ok(Scorer { reference: Arc::new(reference), full_rgb: opaque && !lean, w, h, factor })
     }
 
     /// The pixels each scoring compares: the image's, enlarged if small.
@@ -290,14 +316,19 @@ impl Scorer {
         self.compare(distorted, is_opaque(distorted))
     }
 
-    fn direct_rgb(&self) -> bool {
-        self.opaque && self.factor == 1 && self.w >= 8 && self.h >= 8 && self.w * self.h <= par::WORKING_PIXELS
+    fn direct_rgb(&self) -> Option<&Ssimulacra2Reference> {
+        match self.reference.as_ref() {
+            Reference::Cpu(reference) if self.full_rgb && self.factor == 1 && self.w >= 8 && self.h >= 8 && self.w * self.h <= par::WORKING_PIXELS => {
+                Some(reference)
+            }
+            _ => None,
+        }
     }
 
     fn compare_palette(&self, palette: &[RGBA], indices: &[u8]) -> Result<f64, BoxError> {
         let opaque = is_opaque(palette);
-        if opaque && self.direct_rgb() {
-            return Ok(self.reference.compare_rgbx8(palette.as_bytes(), Some(indices), &ssim_config())?);
+        if let Some(reference) = self.direct_rgb().filter(|_| opaque) {
+            return Ok(reference.compare_rgbx8(palette.as_bytes(), Some(indices), &ssim_config())?);
         }
         let pixels: Vec<RGBA> = indices.iter().map(|&i| palette[i as usize]).collect();
         self.compare(&pixels, opaque)
@@ -305,24 +336,27 @@ impl Scorer {
 
     fn compare(&self, distorted: &[RGBA], opaque: bool) -> Result<f64, BoxError> {
         let (w, h) = (self.w * self.factor, self.h * self.factor);
-        if opaque && self.direct_rgb() && distorted.len() == w * h {
-            return Ok(self.reference.compare_rgbx8(distorted.as_bytes(), None, &ssim_config())?);
+        if distorted.len() != self.w * self.h {
+            return Err("images differ in size".into());
         }
-        if self.factor == 2 && self.opaque && opaque && w >= 8 && h >= 8 && distorted.len() == self.w * self.h {
-            return Ok(self.reference.compare_rgbx8_2x(distorted.as_bytes(), &ssim_config())?);
+        let reference = match self.reference.as_ref() {
+            Reference::Cpu(reference) => reference,
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            Reference::Gpu(gpu) => return gpu.compare(&enlarged_bytes(distorted, self.w, self.h, self.factor), opaque),
+        };
+        if let Some(direct) = self.direct_rgb().filter(|_| opaque) {
+            return Ok(direct.compare_rgbx8(distorted.as_bytes(), None, &ssim_config())?);
+        }
+        if self.factor == 2 && self.full_rgb && opaque && w >= 8 && h >= 8 {
+            return Ok(reference.compare_rgbx8_2x(distorted.as_bytes(), &ssim_config())?);
         }
         let bytes = enlarged_bytes(distorted, self.w, self.h, self.factor);
-        Ok(self.reference.compare_with_config(&slice(&bytes, w, h, opaque)?, &ssim_config())?)
+        Ok(reference.compare_with_config(&slice(&bytes, w, h, opaque)?, &ssim_config())?)
     }
 }
 
 fn is_opaque(pixels: &[RGBA]) -> bool {
     pixels.iter().all(|p| p.a == 255)
-}
-
-fn new_reference(source: &PixelSlice<'_>) -> Result<Ssimulacra2Reference, BoxError> {
-    let pixels = source.width() as usize * source.rows() as usize;
-    reference_of(source, pixels > LEAN_PIXELS)
 }
 
 fn reference_of(source: &PixelSlice<'_>, lean: bool) -> Result<Ssimulacra2Reference, BoxError> {
@@ -626,6 +660,7 @@ struct Search<'p> {
     frames: usize,
     /// An animation's timing, for its file (None for a still image).
     timing: Option<&'p Timing>,
+    device: Device,
     factor: usize,
     opaque: bool,
     reference: Option<Scorer>,
@@ -635,7 +670,7 @@ struct Search<'p> {
     /// requested keys into evaluations, keeping selection and counts local.
     previous: HashMap<(u32, Variant), Evaluation>,
     /// An animation's references, one per frame.
-    frame_references: Vec<Ssimulacra2Reference>,
+    frame_references: Vec<Scorer>,
     /// Every frame's score in the latest animation scoring.
     frame_scores: Vec<f64>,
     /// Palettes by size and source.
@@ -647,11 +682,12 @@ struct Search<'p> {
 
 impl<'p> Search<'p> {
     fn new(pixels: &'p [RGBA], w: usize, h: usize, animation: Option<(usize, &'p Timing)>, options: &Settings) -> Self {
-        Self::empty(pixels, w, h, animation, options.clock, options.variants.iter().any(|v| v.source == Source::Wu))
+        Self::empty(pixels, w, h, animation, options.clock, options.variants.iter().any(|v| v.source == Source::Wu), options.device)
     }
 
-    fn empty(pixels: &'p [RGBA], w: usize, h: usize, animation: Option<(usize, &'p Timing)>, clock: Option<fn() -> f64>, use_wu: bool) -> Self {
+    fn empty(pixels: &'p [RGBA], w: usize, h: usize, animation: Option<(usize, &'p Timing)>, clock: Option<fn() -> f64>, use_wu: bool, device: Device) -> Self {
         Search {
+            device,
             pixels,
             w,
             h,
@@ -911,12 +947,8 @@ impl<'p> Search<'p> {
             let t = self.tick();
             // full references for all frames would take several times the memory of the frames
             let lean = w * h * self.frames > LEAN_PIXELS;
-            let (sw, sh, factor) = (self.w, self.h, self.factor);
-            let opaque = self.opaque;
-            let built = par::map(&(0..self.frames).collect::<Vec<_>>(), |&f| {
-                let bytes = enlarged_bytes(source(f), sw, sh, factor);
-                slice(&bytes, w, h, opaque).and_then(|s| reference_of(&s, lean)).map_err(|e| e.to_string())
-            });
+            let (sw, sh, device) = (self.w, self.h, self.device);
+            let built = par::map(&(0..self.frames).collect::<Vec<_>>(), |&f| Scorer::build(source(f), sw, sh, device, lean).map_err(|e| e.to_string()));
             self.frame_references = built.into_iter().collect::<Result<_, _>>()?;
             self.profile.reference += self.tick() - t;
         }
@@ -924,12 +956,10 @@ impl<'p> Search<'p> {
         let repeats = |f: usize| f > 0 && source(f) == source(f - 1) && indices[f * n..(f + 1) * n] == indices[(f - 1) * n..f * n];
         let distinct: Vec<usize> = (0..self.frames).filter(|&f| !repeats(f)).collect();
         let opaque = is_opaque(palette);
-        let (sw, sh, factor) = (self.w, self.h, self.factor);
         let references = &self.frame_references;
         let score = |&f: &usize| {
             let remapped: Vec<RGBA> = indices[f * n..(f + 1) * n].iter().map(|&i| palette[i as usize]).collect();
-            let bytes = enlarged_bytes(&remapped, sw, sh, factor);
-            slice(&bytes, w, h, opaque).and_then(|s| Ok(references[f].compare_with_config(&s, &ssim_config())?)).map_err(|e| e.to_string())
+            references[f].compare(&remapped, opaque).map_err(|e| e.to_string())
         };
         let at_once = (PARALLEL_SCORED_PIXELS / (w * h)).max(1);
         let scores: Vec<Result<f64, String>> = distinct.chunks(at_once).flat_map(|frames| par::map(frames, score)).collect();
@@ -960,7 +990,7 @@ impl<'p> Search<'p> {
             self.evaluations.insert((colors, variant), cached);
             return Ok(());
         }
-        self.ensure_prepared();
+        self.ensure_prepared()?;
         let prepared = self.prepared.as_deref();
         let t0 = self.tick();
         let palette_key = (colors, variant.source);
@@ -968,12 +998,12 @@ impl<'p> Search<'p> {
         let all_h = self.h * self.frames;
         if !self.palettes.contains_key(&palette_key) {
             let palette = match variant.source {
-                Source::Search => palette::SEARCH.palette(self.pixels, self.w, all_h, colors, prepared),
-                Source::Plain => palette::PLAIN.palette(self.pixels, self.w, all_h, colors, prepared),
+                Source::Search => palette::SEARCH.palette(self.pixels, self.w, all_h, colors, prepared, self.device)?,
+                Source::Plain => palette::PLAIN.palette(self.pixels, self.w, all_h, colors, prepared, self.device)?,
                 Source::Refined => {
                     let base = match self.palettes.get(&(colors, Source::Plain)) {
                         Some(palette) => palette.clone(),
-                        None => palette::PLAIN.palette(self.pixels, self.w, all_h, colors, prepared),
+                        None => palette::PLAIN.palette(self.pixels, self.w, all_h, colors, prepared, self.device)?,
                     };
                     refine_palette(self.pixels, &base, REFINE_ITERATIONS, REFINE_POWER)
                 }

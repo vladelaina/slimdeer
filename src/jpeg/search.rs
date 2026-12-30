@@ -76,9 +76,9 @@ impl<'a> Encoder<'a> {
         par::map(qualities, |&q| self.encode(q)).into_iter().collect()
     }
 
-    pub fn prepare(&self) -> Result<(Scorer, Option<First>), Error> {
+    pub fn prepare(&self, device: crate::Device) -> Result<(Scorer, Option<First>), Error> {
         let p = self.photo;
-        let reference = || Scorer::new(&p.pixels, p.width, p.height);
+        let reference = || Scorer::on_device(&p.pixels, p.width, p.height, device);
         if !cfg!(feature = "parallel") || p.pixels.len() > par::WORKING_PIXELS {
             return Ok((reference()?, None));
         }

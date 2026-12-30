@@ -7,17 +7,17 @@ use slimdeer::{codec, search};
 use super::Error;
 
 /// --score: SSIMULACRA2 of `other` against `file`, printed.
-pub fn score(file: &str, other: &str) -> Result<(), Error> {
+pub fn score(file: &str, other: &str, device: slimdeer::Device) -> Result<(), Error> {
     let input = fs::read(file)?;
     if slimdeer::apng::is_animated(&input) {
-        println!("{:.4}", frame_scores(&input, &fs::read(other)?)?.into_iter().fold(f64::INFINITY, f64::min));
+        println!("{:.4}", frame_scores(&input, &fs::read(other)?, device)?.into_iter().fold(f64::INFINITY, f64::min));
         return Ok(());
     }
     let (a, b) = (decode_any(&input)?, decode_any(&fs::read(other)?)?);
     if (a.width, a.height) != (b.width, b.height) {
         return Err("images differ in size".into());
     }
-    println!("{:.4}", search::score(&a.pixels, &b.pixels, a.width, a.height)?);
+    println!("{:.4}", search::Scorer::on_device(&a.pixels, a.width, a.height, device)?.score(&b.pixels)?);
     Ok(())
 }
 
@@ -32,7 +32,7 @@ pub fn upscale(file: &str, output: &str, k: usize) -> Result<(), Error> {
 
 /// SSIMULACRA2 of each frame of animation `a` against the frame animation `b` shows at the same
 /// time (b may have merged frames that repeat into longer ones), default images aside.
-fn frame_scores(a: &[u8], b: &[u8]) -> Result<Vec<f64>, Error> {
+fn frame_scores(a: &[u8], b: &[u8], device: slimdeer::Device) -> Result<Vec<f64>, Error> {
     let (a, b) = (slimdeer::apng::decode(a)?, slimdeer::apng::decode(b)?);
     if (a.width, a.height) != (b.width, b.height) {
         return Err("animations differ in size".into());
@@ -50,7 +50,7 @@ fn frame_scores(a: &[u8], b: &[u8]) -> Result<Vec<f64>, Error> {
         .enumerate()
         .map(|(i, &t)| {
             let j = sb.iter().rposition(|&s| s <= t + 1e-9).unwrap_or(0);
-            search::score(frame(&a, i), frame(&b, j), a.width, a.height)
+            search::Scorer::on_device(frame(&a, i), a.width, a.height, device)?.score(frame(&b, j))
         })
         .collect()
 }

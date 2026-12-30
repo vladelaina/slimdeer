@@ -112,7 +112,8 @@ The [research notes](experiments/palette-feedback/FINDINGS.md) follow every step
 ```bash
 slimdeer photo.jpg                 # photo.min.jpg, at a quality picked for it
 slimdeer *.png -d dist             # dist/NAME.png for each
-slimdeer -r assets -d dist         # every PNG and JPEG under assets, into the same folders under dist
+slimdeer -r assets -d dist         # PNG, JPEG and still WebP files under assets, into the same folders under dist
+slimdeer --device gpu -v shot.webp # shot.min.webp, with GPU processing and per-file timing
 slimdeer logo.png --format webp    # logo.min.webp (also avif; from a PNG or a JPEG)
 slimdeer in.png -o out.avif        # out.avif, the format as its name says
 slimdeer shot.png --target 90      # a fixed SSIMULACRA2 score: 90 looks lossless, 70 is high quality
@@ -120,11 +121,21 @@ slimdeer - < in.png > out.png      # stdin to stdout
 slimdeer --help
 ```
 
-Like `cp`, it says nothing unless something goes wrong: `-v` says what each file came to, and `--json` prints each file's report, a JSON line per file. A file that fails doesn't stop the others (slimdeer then exits 1). A name it makes up never replaces an input; `-o` can. With `-r`, a folder stands for the PNGs and JPEGs in it and every folder below it: hidden ones, linked folders, earlier `NAME.min.EXT` outputs and a `-d` folder inside it are left out, so running it again on the same folder doesn't compress them twice. Two inputs that would get the same output name are reported, not written over each other.
+The CLI stays quiet on success. Use `-v` for sizes and per-file times or `--json` for a JSON report per file. A file that fails doesn't stop the others (slimdeer then exits 1). A name it makes up never replaces an input. An explicit `-o` can. With `-r`, a folder stands for the PNG, JPEG and WebP files in it and every folder below it. Hidden files and folders, linked folders, earlier `NAME.min.EXT` outputs and a `-d` folder inside it are left out. Two inputs that would get the same output name are reported and kept separate.
+
+Still WebP inputs stay WebP. The search compares a palette version and lossy WebP against the decoded original, preserving any ICC profile. It keeps the original bytes if the candidate is larger or falls short of the quality target. Animated WebP input is unsupported.
 
 With the default build, consecutive still PNGs can share the thread pool in groups of up to three when writing PNG or WebP. Each input must be at most one megapixel and 12 MiB. This can raise peak memory use. Writes and reports stay in input order.
 
 From source: `cargo build --release`, and the binary is `target/release/slimdeer`.
+
+### GPU processing
+
+Native builds default to `--device cpu`. Use `--device gpu` to run SSIMULACRA2 scoring and large opaque k-means assignments on an OpenCL GPU. Encoding, decoding, dithering and the rest of the search use the CPU. The feature also works with `--score`. Library users can set `Settings::device` to `slimdeer::Device::Gpu`.
+
+The default native build includes the `gpu` feature and loads OpenCL only on request. The driver must support OpenCL 1.2, double precision and correctly rounded single-precision division. Dedicated GPUs take priority. If initialization fails, the command reports the error. The browser stays on the CPU.
+
+Use `-v` to see the selected GPU. File timings include reads and writes and exclude the one-time OpenCL initialization, which can outweigh the savings on a single image. Pass multiple files in one invocation to share that cost. GPU reductions can differ slightly in the last digits of a score, which can affect close decisions. Run `cargo test --release --test gpu -- --ignored` on a supported machine to compare both modes.
 
 ## Browser
 

@@ -7,24 +7,26 @@ use std::sync::Arc;
 type Key = (u32, Variant);
 
 impl Search<'_> {
-    pub(super) fn ensure_prepared(&mut self) {
+    pub(super) fn ensure_prepared(&mut self) -> Result<(), BoxError> {
         if self.prepared.is_some() || !self.opaque || self.timing.is_some() || self.pixels.len() > palette::Prepared::MAX_PIXELS {
-            return;
+            return Ok(());
         }
         let start = self.tick();
-        self.prepared = Some(Arc::new(palette::Prepared::new(self.pixels, self.w, self.h, self.use_wu)));
+        self.prepared = Some(Arc::new(palette::Prepared::new(self.pixels, self.w, self.h, self.use_wu, self.device)?));
         self.profile.quantize += self.tick() - start;
+        Ok(())
     }
 
     /// The scorer only reads the source. The other job owns the mutable
     /// search until both finish, so nested Rayon jobs never wait on a lock.
     pub(super) fn prepare_with_reference(&mut self, prepare: impl FnOnce(&mut Self) -> Result<(), BoxError> + Send) -> Result<(), BoxError> {
         let (pixels, w, h, clock) = (self.pixels, self.w, self.h, self.clock);
+        let device = self.device;
         let tick = || clock.map_or(0., |f| f());
         let ((reference, elapsed), prepared) = par::join(
             || {
                 let start = tick();
-                let reference = Scorer::new(pixels, w, h).map_err(|e| e.to_string());
+                let reference = Scorer::on_device(pixels, w, h, device).map_err(|e| e.to_string());
                 (reference, tick() - start)
             },
             || prepare(self).map_err(|e| e.to_string()),
@@ -37,10 +39,7 @@ impl Search<'_> {
 
     pub(super) fn initial_candidates(&mut self, variants: &[Variant]) -> Result<(), BoxError> {
         if self.reference.is_none() {
-            self.prepare_with_reference(|s| {
-                s.ensure_prepared();
-                Ok(())
-            })?;
+            self.prepare_with_reference(Self::ensure_prepared)?;
         }
         let keys: Vec<_> = std::iter::once(REFERENCE).chain(variants.iter().copied()).map(|v| (HIGH, v)).collect();
         self.grouped(&keys, true)
@@ -91,9 +90,9 @@ impl Search<'_> {
             }
             return Ok(());
         }
-        self.ensure_prepared();
+        self.ensure_prepared()?;
         let parts = par::map(&groups, |group| -> Result<_, String> {
-            let mut part = Search::empty(self.pixels, self.w, self.h, None, self.clock, self.use_wu);
+            let mut part = Search::empty(self.pixels, self.w, self.h, None, self.clock, self.use_wu, self.device);
             part.reference = self.reference.clone();
             part.prepared = self.prepared.clone();
             let palette_key = (group[0].0, group[0].1.source);
@@ -149,7 +148,7 @@ impl Search<'_> {
         // Wu has its own palette. Start with HIGH while the other variants
         // refine their shared guesses. Only the ordinary search below gets
         // to decide which candidates count, in the original order.
-        let mut ahead = Search::empty(self.pixels, self.w, self.h, None, self.clock, self.use_wu);
+        let mut ahead = Search::empty(self.pixels, self.w, self.h, None, self.clock, self.use_wu, self.device);
         ahead.prepared = self.prepared.clone();
         ahead.reference = self.reference.clone();
         let (found, ready) =
@@ -216,8 +215,8 @@ mod tests {
     fn wu_lookahead_preserves_order_scores_and_files() {
         let (w, h) = (81, 63);
         let pixels: Vec<_> = (0..w * h).map(|i| RGBA::new((i % w * 3) as u8, (i / w * 4) as u8, (i * 31) as u8, 255)).collect();
-        let mut serial = Search::empty(&pixels, w, h, None, None, true);
-        let mut parallel = Search::empty(&pixels, w, h, None, None, true);
+        let mut serial = Search::empty(&pixels, w, h, None, None, true, crate::Device::Cpu);
+        let mut parallel = Search::empty(&pixels, w, h, None, None, true, crate::Device::Cpu);
         for search in [&mut serial, &mut parallel] {
             search.initial_candidates(&DEFAULT_VARIANTS).unwrap();
         }

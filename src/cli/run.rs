@@ -10,7 +10,7 @@ use std::{
 
 use super::{
     args::Command,
-    encode::{encode, is_jpeg, named_by, Format, PNG_SIGNATURE},
+    encode::{encode, named_by, Format},
     files::{destination, file_id, images_under, Destination, FileId, Input},
     report::{json_line, plain, verbose_line},
     tools::{score, upscale},
@@ -23,8 +23,18 @@ type Encoded = (Vec<u8>, String, bool);
 impl Command {
     /// Runs it; the exit code.
     pub fn run(&self) -> i32 {
+        if self.settings.device == slimdeer::Device::Gpu {
+            match self.settings.device.name() {
+                Ok(name) if self.verbose => eprintln!("slimdeer: GPU processing on {name} (OpenCL)"),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("slimdeer: {e}. Use --device cpu to run on the CPU.");
+                    return 1;
+                }
+            }
+        }
         let helper = if let Some(other) = &self.score_against {
-            Some(score(&self.files[0], other))
+            Some(score(&self.files[0], other, self.settings.device))
         } else {
             self.upscale.map(|k| upscale(&self.files[0], self.output.as_deref().unwrap_or_default(), k))
         };
@@ -83,15 +93,11 @@ impl Command {
     }
 
     fn compress(&self, input: &Input, files: &mut Files, start: Instant, bytes: &[u8]) -> Result<(), Error> {
-        let jpeg = is_jpeg(bytes);
-        if !jpeg && !bytes.starts_with(PNG_SIGNATURE) {
-            return Err("not a PNG or a JPEG".into());
-        }
-        let own = Format::own(jpeg);
+        let own = Format::detect(bytes)?;
         let format = self.format.or(named_by(self.output.as_deref())).unwrap_or(own);
         let destination = destination(input, self.output.as_deref(), self.dir.as_deref(), format, format == own);
         files.check(input, &destination)?;
-        let encoded = encode(bytes, jpeg, format, &self.settings)?;
+        let encoded = encode(bytes, own, format, &self.settings)?;
         self.write(input, files, destination, start, bytes.len(), encoded)
     }
 

@@ -11,7 +11,7 @@ pub fn verbose_line(from: &str, to: &str, input_bytes: usize, output_bytes: usiz
         let sign = if change < 0.0 { "\u{2212}" } else { "+" };
         format!("{} \u{2192} {} ({sign}{:.0}%)", size(input_bytes), size(output_bytes), change.abs())
     };
-    format!("{from} \u{2192} {to}: {what}, {seconds:.1} s")
+    format!("{from} \u{2192} {to}: {what}, {seconds:.3} s")
 }
 
 /// --json's line: the library's report with the input, the output and the input's size added.

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::color::{distance, to_color, to_rgba, Color, Nearest, DIM};
-use crate::{par, RGBA};
+use crate::{codec::Error, par, Device, RGBA};
 
 mod cache;
 mod cuts;
@@ -46,8 +46,8 @@ pub const PLAIN: Quantizer = Quantizer { rounds: 5, feedback: None };
 
 impl Quantizer {
     /// Palette of at most `colors` entries.
-    pub fn palette(&self, pixels: &[RGBA], w: usize, h: usize, colors: u32, prepared: Option<&Prepared>) -> Vec<RGBA> {
-        let mut palette = build(pixels, None, colors as usize, self.rounds, prepared);
+    pub fn palette(&self, pixels: &[RGBA], w: usize, h: usize, colors: u32, prepared: Option<&Prepared>, device: Device) -> Result<Vec<RGBA>, Error> {
+        let mut palette = build(pixels, None, colors as usize, self.rounds, prepared, device)?;
         if let Some(gain) = self.feedback {
             let indices = crate::remap::remap(pixels, w, h, &palette, 0.0, prepared.map(|p| &p.maps));
             let mut map = vec![0; pixels.len()];
@@ -58,31 +58,47 @@ impl Quantizer {
                     *dst = if gain == 1.0 { err.saturating_add(32) } else { (32.0 + gain * err as f32).min(255.0) as u8 };
                 }
             });
-            palette = build(pixels, Some(&map), colors as usize, self.rounds, prepared);
+            palette = build(pixels, Some(&map), colors as usize, self.rounds, prepared, device)?;
         }
-        palette
+        Ok(palette)
     }
 }
 
 /// Weighted Lloyd iterations; the first `fixed` centers stay put. A center left with no colors
 /// moves to the worst-served color.
-fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: usize, previous: Option<&[u8]>) -> Vec<u8> {
+fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: usize, previous: Option<&[u8]>, device: Device) -> Result<Vec<u8>, Error> {
     let mut assigned = previous.map_or_else(|| vec![0; entries.len()], |a| a.to_vec());
     let mut picks: Vec<u8> = vec![0; entries.len()];
     // Means of opaque entries and replacements drawn from them stay opaque.
     let opaque = entries.iter().all(|(c, _)| c[..3] == c[3..]) && centers.iter().all(|c| c[..3] == c[3..]);
+    // Small palettes and histograms cost more to transfer than to search locally.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    let mut gpu =
+        (device == Device::Gpu && opaque && entries.len() >= 16_384 && centers.len() >= 32).then(|| crate::gpu::Assignments::new(entries)).transpose()?;
+    #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+    let _ = device;
     for it in 0..iterations {
         let nearest = Nearest::new(centers);
         // The nearest centers, in slices much finer than par::CHUNK: an image's colors are often
         // only one or two chunks, which left most threads idle. The sums below still add up in
         // CHUNK-sized parts and color order, so the centers come out the same.
-        par::fill(&mut picks, PICK_SLICE, |offset, slice| {
-            let use_hint = it > 0 || previous.is_some();
-            for (((c, _), pick), &last) in entries[offset..].iter().zip(slice).zip(&assigned[offset..]) {
-                let hint = use_hint.then_some(last);
-                *pick = if opaque { nearest.find_opaque(c, hint) } else { nearest.find(c, hint) }.0;
+        let use_hint = it > 0 || previous.is_some();
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        let indices = gpu.as_mut().map(|g| g.pick(centers)).transpose()?;
+        #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+        let indices: Option<&[u16]> = None;
+        if let Some(indices) = indices {
+            for (i, &index) in indices.iter().enumerate() {
+                picks[i] = u8::try_from(index).unwrap_or_else(|_| nearest.find_opaque(&entries[i].0, use_hint.then_some(assigned[i])).0);
             }
-        });
+        } else {
+            par::fill(&mut picks, PICK_SLICE, |offset, slice| {
+                for (((c, _), pick), &last) in entries[offset..].iter().zip(slice).zip(&assigned[offset..]) {
+                    let hint = use_hint.then_some(last);
+                    *pick = if opaque { nearest.find_opaque(c, hint) } else { nearest.find(c, hint) }.0;
+                }
+            });
+        }
         let parts = par::chunked(entries, |offset, chunk| {
             let mut sums = vec![([0f64; DIM], 0f64); centers.len()];
             for (e, (c, w)) in chunk.iter().enumerate() {
@@ -119,7 +135,7 @@ fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: us
             }
         }
     }
-    assigned
+    Ok(assigned)
 }
 
 /// Wu's color quantizer (Xiaolin Wu, "Efficient Statistical Computations for Optimal Color
@@ -268,9 +284,9 @@ pub fn wu_palette(pixels: &[RGBA], colors: usize, prepared: Option<&Prepared>) -
 
 /// A palette of at most `colors` entries. Pixels count by `weights` (an importance map, 0–255) when
 /// given. A fully transparent entry is kept if any pixel is.
-fn build(pixels: &[RGBA], weights: Option<&[u8]>, colors: usize, rounds: usize, prepared: Option<&Prepared>) -> Vec<RGBA> {
+fn build(pixels: &[RGBA], weights: Option<&[u8]>, colors: usize, rounds: usize, prepared: Option<&Prepared>, device: Device) -> Result<Vec<RGBA>, Error> {
     if let Some(p) = prepared.filter(|p| weights.is_none() || p.has_ids()) {
-        return palette_colors(p.centers(weights, colors, rounds));
+        return Ok(palette_colors(p.centers(weights, colors, rounds, device)?));
     }
     let mut counts = histogram(pixels, weights);
     let mut pinned: Vec<Color> = Vec::new();
@@ -285,9 +301,9 @@ fn build(pixels: &[RGBA], weights: Option<&[u8]>, colors: usize, rounds: usize, 
         centers.extend(entries.iter().map(|e| e.0));
     } else if free > 0 {
         centers.extend(median_cut(&mut entries, free, None));
-        kmeans(&entries, &mut centers, pinned.len(), rounds, None);
+        kmeans(&entries, &mut centers, pinned.len(), rounds, None, device)?;
     }
-    palette_colors(centers)
+    Ok(palette_colors(centers))
 }
 
 fn palette_colors(centers: Vec<Color>) -> Vec<RGBA> {

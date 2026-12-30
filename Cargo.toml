@@ -10,7 +10,9 @@ repository = "https://github.com/heydeer/slimdeer"
 include = ["/src", "/tests", "/README.md", "/LICENSE"]
 
 [features]
-default = ["mimalloc", "parallel", "oxipng", "webp", "jpeg", "avif"]
+default = ["mimalloc", "parallel", "oxipng", "webp", "jpeg", "avif", "gpu"]
+# Native OpenCL scoring. The driver is loaded only when a GPU is requested.
+gpu = ["dep:opencl3", "fast-ssim2/unstable-internals"]
 # Only the native executable installs a global allocator. Library users keep their own.
 mimalloc = ["dep:mimalloc"]
 # Threads for palettes, remapping, scoring, oxipng and libaom (web/'s threaded build turns it on too).
@@ -47,6 +49,7 @@ zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"], 
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
+opencl3 = { version = "0.12.4", optional = true }
 
 [workspace]
 members = [".", "web/wasm", "tools/quantlab", "tools/webplab", "tools/aviflab", "vendor/mozjpeg", "vendor/libaom"]

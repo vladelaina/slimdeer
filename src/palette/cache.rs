@@ -6,7 +6,7 @@ use super::{
     histogram::{convert_counts, entries, histogram, pixel_ids, sort_counts},
     kmeans, median_cut, online, Color, Entry, MAX_ENTRIES, PLAIN,
 };
-use crate::{par, remap, RGBA};
+use crate::{codec::Error, par, remap, Device, RGBA};
 
 pub(crate) struct Prepared {
     pub maps: remap::Prepared,
@@ -33,7 +33,7 @@ impl Prepared {
         !self.ids.is_empty()
     }
 
-    pub fn new(pixels: &[RGBA], w: usize, h: usize, use_wu: bool) -> Self {
+    pub fn new(pixels: &[RGBA], w: usize, h: usize, use_wu: bool, device: Device) -> Result<Self, Error> {
         debug_assert!(pixels.len() <= Self::MAX_PIXELS && pixels.iter().all(|p| p.a == 255));
         let (maps, mut counts) = par::join(|| remap::Prepared::new(pixels, w, h), || histogram(pixels, None));
         let (entries, ids) = if counts.len() <= MAX_ENTRIES {
@@ -56,41 +56,43 @@ impl Prepared {
             Vec::new()
         };
         let mut cuts = Cuts::new(entries.len());
-        let plain = (entries.len() > 256).then(|| {
+        let plain = if entries.len() > 256 {
             let mut entries = entries.clone();
             let mut centers = median_cut(&mut entries, 256, Some(&mut cuts));
-            let assigned = kmeans(&entries, &mut centers, 0, PLAIN.rounds, None);
-            Checkpoint { entries, centers, assigned }
-        });
-        Self { maps, entries, samples, ids, cuts, plain }
+            let assigned = kmeans(&entries, &mut centers, 0, PLAIN.rounds, None, device)?;
+            Some(Checkpoint { entries, centers, assigned })
+        } else {
+            None
+        };
+        Ok(Self { maps, entries, samples, ids, cuts, plain })
     }
 
-    pub(super) fn centers(&self, weights: Option<&[u8]>, colors: usize, rounds: usize) -> Vec<Color> {
+    pub(super) fn centers(&self, weights: Option<&[u8]>, colors: usize, rounds: usize, device: Device) -> Result<Vec<Color>, Error> {
         if weights.is_none() && colors == 256 && rounds >= PLAIN.rounds {
             if let Some(plain) = &self.plain {
                 let mut centers = plain.centers.clone();
                 if rounds > PLAIN.rounds {
-                    kmeans(&plain.entries, &mut centers, 0, rounds - PLAIN.rounds, Some(&plain.assigned));
+                    kmeans(&plain.entries, &mut centers, 0, rounds - PLAIN.rounds, Some(&plain.assigned), device)?;
                 }
-                return centers;
+                return Ok(centers);
             }
         }
         if weights.is_none() && self.cuts.covers(colors) {
             let plain = self.plain.as_ref().expect("cuts belong to a checkpoint");
             let (entries, mut centers) = self.cuts.replay(&self.entries, &plain.entries, colors);
-            kmeans(&entries, &mut centers, 0, rounds, None);
-            return centers;
+            kmeans(&entries, &mut centers, 0, rounds, None, device)?;
+            return Ok(centers);
         }
         let mut entries = match weights {
             None => self.entries.clone(),
             Some(weights) => self.weighted_entries(weights),
         };
         if entries.len() <= colors {
-            return entries.into_iter().map(|e| e.0).collect();
+            return Ok(entries.into_iter().map(|e| e.0).collect());
         }
         let mut centers = median_cut(&mut entries, colors, None);
-        kmeans(&entries, &mut centers, 0, rounds, None);
-        centers
+        kmeans(&entries, &mut centers, 0, rounds, None, device)?;
+        Ok(centers)
     }
 
     // Keep the hot counters contiguous. The uncached histogram sums equal
@@ -129,7 +131,7 @@ mod tests {
     #[test]
     fn weighted_histograms_keep_or_remove_zero_weight_colors() {
         let pixels: Vec<_> = (0..1024).map(|i| RGBA::new((i * 193) as u8, 10, 20, 255)).collect();
-        let prepared = Prepared::new(&pixels, 32, 32, false);
+        let prepared = Prepared::new(&pixels, 32, 32, false, Device::Cpu).unwrap();
         for low in [0, 1] {
             let weights: Vec<_> = pixels.iter().map(|p| p.r.max(low)).collect();
             let mut counts = histogram(&pixels, Some(&weights));
@@ -148,12 +150,12 @@ mod tests {
                 RGBA::new(n as u8, (n >> 8) as u8, (n * 13) as u8, 255)
             })
             .collect();
-        let cache = Prepared::new(&pixels, w, h, true);
+        let cache = Prepared::new(&pixels, w, h, true, Device::Cpu).unwrap();
         assert!(cache.cuts.covers(143));
         for colors in [2, 33, 143, 256] {
             for quantizer in [&PLAIN, &SEARCH] {
-                let fresh = quantizer.palette(&pixels, w, h, colors, None);
-                assert_eq!(fresh, quantizer.palette(&pixels, w, h, colors, Some(&cache)));
+                let fresh = quantizer.palette(&pixels, w, h, colors, None, Device::Cpu).unwrap();
+                assert_eq!(fresh, quantizer.palette(&pixels, w, h, colors, Some(&cache), Device::Cpu).unwrap());
             }
             assert_eq!(wu_palette(&pixels, colors as usize, None), wu_palette(&pixels, colors as usize, Some(&cache)));
         }
@@ -170,8 +172,11 @@ mod tests {
             })
             .collect();
         let weights: Vec<_> = (0..pixels.len()).map(|i| 255 - (i % 13) as u8).collect();
-        let prepared = Prepared::new(&pixels, w, h, false);
+        let prepared = Prepared::new(&pixels, w, h, false, Device::Cpu).unwrap();
         assert!(prepared.entries.len() > u16::MAX as usize);
-        assert_eq!(super::super::build(&pixels, Some(&weights), 13, 2, None), super::super::build(&pixels, Some(&weights), 13, 2, Some(&prepared)));
+        assert_eq!(
+            super::super::build(&pixels, Some(&weights), 13, 2, None, Device::Cpu).unwrap(),
+            super::super::build(&pixels, Some(&weights), 13, 2, Some(&prepared), Device::Cpu).unwrap()
+        );
     }
 }

@@ -69,7 +69,7 @@ pub struct CompressedWebp {
     /// The PNG whose pixels made the lossless candidate (`compress`'s, at `target` where the PNG
     /// search ran for it); None for a JPEG, which has no lossless candidate.
     pub png: Option<Compressed>,
-    /// "lossy" or "lossless"
+    /// "lossy", "lossless" or "original" for a WebP input kept unchanged.
     pub mode: &'static str,
     /// The lossy file's quality (also when the lossless one won): the lowest that reaches the
     /// target, or where none does, the best-scoring one tried.
@@ -126,7 +126,11 @@ impl CompressedWebp {
     }
 }
 
-/// Compresses one PNG file to WebP: `compress` first, for a target and its pixels (twice where the
+pub fn is_webp(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+}
+
+/// Compresses one PNG or still WebP file to WebP: `compress` first, for a target and its pixels (twice where the
 /// automatic target moves, see the module), then the lossless and lossy candidates; the smaller one
 /// that reaches the target wins. A JPEG (with the jpeg feature) becomes lossy WebP (`photo_webp`).
 pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp, Error> {
@@ -134,22 +138,30 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     if crate::jpeg::is_jpeg(input) {
         return photo_webp(input, settings);
     }
-    let icc = icc_profile(input)?;
-    let bitmap = codec::decode(input)?;
+    let webp_input = is_webp(input);
+    let (icc, bitmap) = if webp_input {
+        if riff_chunks(input).any(|(kind, data)| &kind == b"ANIM" || (&kind == b"VP8X" && data.first().is_some_and(|b| b & 2 != 0))) {
+            return Err("animated WebP input is unsupported".into());
+        }
+        let icc = riff_chunks(input).find(|(k, _)| k == b"ICCP").map(|(_, data)| data.to_vec());
+        (icc, decode(input)?)
+    } else {
+        (icc_profile(input)?, codec::decode(input)?)
+    };
     let (w, h) = (bitmap.width, bitmap.height);
     let tick = || settings.clock.map_or(0.0, |c| c());
     let options = settings.webp;
     let mut profile = Profile::default();
     let t = tick();
     // The same full-resolution reference serves both PNG targets and the lossy search.
-    let mut search = WebpSearch::new(input, &bitmap, settings)?;
+    let mut search = WebpSearch::new((!webp_input).then_some(input), &bitmap, settings)?;
     let shared = search.scorer();
     let reference_quality = options.reference_quality.filter(|_| settings.target.is_none());
     let early = cfg!(feature = "parallel") && (shared.is_some() || w * h <= par::WORKING_PIXELS);
     let alpha_effort = if w * h > PARALLEL_PIXELS { options.large_alpha_effort } else { options.method };
     let mut png_search = || search.compress_ahead(settings, Lossless::prepare).map_err(|e| e.to_string());
     let lossy_source = || -> Result<_, String> {
-        let lossies = Lossies::new(&bitmap.pixels, w, h, options, alpha_effort, shared).map_err(|e| e.to_string())?;
+        let lossies = Lossies::new(&bitmap.pixels, w, h, settings, alpha_effort, shared).map_err(|e| e.to_string())?;
         let ahead = if early { Early::prepare(&lossies, reference_quality, tick) } else { Early::default() };
         Ok((lossies, ahead))
     };
@@ -231,6 +243,8 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
         Some(icc) => with_icc(&file, &icc, w, h),
         None => file,
     };
+    let (webp, mode, score) =
+        if webp_input && (webp.len() >= input.len() || score < target) { (input.to_vec(), "original", 100.0) } else { (webp, mode, score) };
     Ok(CompressedWebp {
         webp,
         target,
@@ -259,7 +273,7 @@ fn photo_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp, Error
     let photo = crate::jpeg::decode(input)?;
     let (pixels, w, h) = crate::jpeg::oriented(photo.pixels, photo.width, photo.height, photo.orientation);
     let icc = photo.icc.filter(|icc| !crate::jpeg::is_srgb(icc));
-    let lossies = Lossies::new(&pixels, w, h, options, options.method, None)?;
+    let lossies = Lossies::new(&pixels, w, h, settings, options.method, None)?;
     drop(pixels);
     profile.png = tick() - t;
 
@@ -344,15 +358,16 @@ impl Lossies {
         Ok(self.tries(&[quality as u32], libwebp::Tuning::default())?.remove(0))
     }
 
-    fn new(pixels: &[RGBA], w: usize, h: usize, options: WebpOptions, alpha_effort: u8, scorer: Option<Scorer>) -> Result<Self, Error> {
+    fn new(pixels: &[RGBA], w: usize, h: usize, settings: &Settings, alpha_effort: u8, scorer: Option<Scorer>) -> Result<Self, Error> {
+        let options = settings.webp;
         let convert = || libwebp::Source::new(pixels.as_bytes(), w, h, options.sharp_yuv);
         let (source, scorer) = match scorer {
             Some(scorer) => (convert()?, scorer),
             None if cfg!(feature = "parallel") && w * h <= par::WORKING_PIXELS => {
-                let (source, reference) = par::join(convert, || Scorer::new(pixels, w, h).map_err(|e| e.to_string()));
+                let (source, reference) = par::join(convert, || Scorer::on_device(pixels, w, h, settings.device).map_err(|e| e.to_string()));
                 (source?, reference?)
             }
-            None => (convert()?, Scorer::new(pixels, w, h)?),
+            None => (convert()?, Scorer::on_device(pixels, w, h, settings.device)?),
         };
         let raw_alpha = pixels.iter().any(|p| p.a < 255);
         let mut lossies = Lossies { source, scorer, raw_alpha, alpha: None, options };
@@ -463,8 +478,9 @@ fn riff_chunks(webp: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     std::iter::from_fn(move || {
         let kind: [u8; 4] = rest.get(..4)?.try_into().unwrap();
         let len = u32::from_le_bytes(rest.get(4..8)?.try_into().unwrap()) as usize;
-        let data = rest.get(8..8 + len)?;
-        rest = rest.get(8 + len + len % 2..).unwrap_or_default();
+        let end = len.checked_add(8)?;
+        let data = rest.get(8..end)?;
+        rest = rest.get(end.checked_add(len % 2)?..).unwrap_or_default();
         Some((kind, data))
     })
 }
@@ -537,7 +553,7 @@ mod tests {
         let vp8 = |file: &[u8]| riff_chunks(file).find(|(k, _)| k == b"VP8 ").unwrap().1.to_vec();
         let options = WebpOptions::default();
         for alpha_effort in [options.method, options.large_alpha_effort] {
-            let lossies = Lossies::new(&pixels, 120, 70, options, alpha_effort, None).unwrap();
+            let lossies = Lossies::new(&pixels, 120, 70, &Settings::default(), alpha_effort, None).unwrap();
             for (quality, tuning) in [(30, tuning(&options)), (75, libwebp::Tuning::default()), (95, tuning(&options))] {
                 let shipped = lossies.finished(lossies.tries(&[quality], tuning).unwrap().remove(0));
                 let direct = libwebp::encode_lossy(pixels.as_bytes(), 120, 70, &lossies.settings(quality, tuning, true)).unwrap();

@@ -95,6 +95,40 @@ fn reads_stdin_and_writes_stdout() {
 }
 
 #[test]
+fn device_selection_is_explicit_and_defaults_to_cpu() {
+    let dir = folder("device", &["a.png"]);
+    let invalid = slimdeer(&dir, &["--device", "unknown", "a.png"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(!dir.join("a.min.png").exists());
+    assert!(slimdeer(&dir, &["--device=cpu", "a.png"]).status.success());
+    assert_eq!(fs::read(dir.join("a.min.png")).unwrap(), slimdeer::compress(&sample(), &Default::default()).unwrap().png);
+    #[cfg(not(feature = "gpu"))]
+    {
+        let missing = slimdeer(&dir, &["--device", "gpu", "a.png", "-o", "other.png"]);
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(!dir.join("other.png").exists());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("gpu feature"));
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "webp")]
+#[test]
+fn recurses_over_still_webp_without_replacing_the_source() {
+    let dir = folder("webp-input", &[]);
+    let input = slimdeer::compress_webp(&sample(), &Default::default()).unwrap().webp;
+    fs::write(dir.join("a.WEBP"), &input).unwrap();
+    let run = slimdeer(&dir, &["-r", ".", "--device", "cpu", "--json"]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let output = fs::read(dir.join("a.min.WEBP")).unwrap();
+    assert!(slimdeer::webp::is_webp(&output) && output.len() <= input.len());
+    assert_eq!(fs::read(dir.join("a.WEBP")).unwrap(), input);
+    assert!(!slimdeer(&dir, &["a.WEBP", "-o", "bad.png"]).status.success());
+    assert!(!dir.join("bad.png").exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn json_is_a_line_per_file() {
     let dir = folder("json", &["a.png", "b.png"]);
     let run = slimdeer(&dir, &["a.png", "b.png", "--json"]);
@@ -116,7 +150,7 @@ fn a_bad_file_doesnt_stop_the_others() {
     let run = slimdeer(&dir, &["notes.txt", "missing.png", "good.png"]);
     assert_eq!(run.status.code(), Some(1));
     let said = String::from_utf8(run.stderr).unwrap();
-    assert!(said.contains("notes.txt: not a PNG or a JPEG") && said.contains("missing.png: no such file"), "{said}");
+    assert!(said.contains("notes.txt: not a PNG, JPEG or still WebP") && said.contains("missing.png: no such file"), "{said}");
     assert!(is_png(&dir.join("good.min.png")));
     fs::remove_dir_all(&dir).unwrap();
 }

@@ -2,7 +2,7 @@
 //!
 //!   slimdeer [OPTIONS] FILE...     (HELP below)
 //!
-//! Each FILE, a PNG or a JPEG, comes out smaller at a quality picked for it, next to it as
+//! Each FILE, a PNG, JPEG or still WebP, comes out smaller at a quality picked for it, next to it as
 //! NAME.min.EXT, in a folder with -d, or where -o says. With -r a FILE that is a folder stands for
 //! the images in it and below it, and -d's folder gets a copy of its layout. Like cp and pngquant, it says nothing unless
 //! something goes wrong: -v says what each file came to (on stderr), --json prints each file's

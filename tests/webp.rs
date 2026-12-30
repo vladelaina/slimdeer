@@ -49,6 +49,24 @@ fn reaches_the_target_in_the_smaller_file() {
 }
 
 #[test]
+fn recompresses_still_webp_and_keeps_the_original_on_a_miss() {
+    use rgb::ComponentBytes;
+    let pixels = photo(false);
+    let input = libwebp::encode_lossless(pixels.as_bytes(), 96, 80, 3).unwrap();
+    let out = compress_webp(&input, &Settings::default()).unwrap();
+    assert!(out.webp.len() < input.len() && out.score >= out.target);
+    let decoded = webp::decode(&out.webp).unwrap();
+    let score = search::score(&pixels, &decoded.pixels, 96, 80).unwrap();
+    assert!((out.score - score).abs() < 1e-6);
+    let strict = compress_webp(&input, &Settings { target: Some(100.), ..Default::default() }).unwrap();
+    assert_eq!(strict.mode, "original");
+    assert_eq!(strict.webp, input);
+    assert_eq!(strict.score, 100.);
+    let animated = b"RIFF\x0c\x00\x00\x00WEBPANIM\x00\x00\x00\x00";
+    assert!(compress_webp(animated, &Settings::default()).err().unwrap().to_string().contains("animated"));
+}
+
+#[test]
 fn misses_by_the_least() {
     // out of reach for a palette (about 28 on this image, scored 4× enlarged) and for lossy WebP
     let out = compress_webp(&png(&photo(false)), &Settings { target: Some(95.0), ..Default::default() }).unwrap();

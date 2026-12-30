@@ -76,7 +76,7 @@ impl Destination {
     }
 }
 
-/// The PNG and JPEG files under `root`, by their extension, in order, and each folder below it that
+/// The PNG, JPEG and still WebP files under `root`, by their extension, in order, and each folder below it that
 /// couldn't be read, with why. Every folder below is read, but not hidden files or folders, nor
 /// slimdeer's own NAME.min.EXT outputs, so that running it on a folder again doesn't compress those
 /// too; nor `skip` (-d's folder, whose outputs keep the inputs' names, where it is in the tree);
@@ -126,7 +126,8 @@ pub fn images_under(root: &Path, skip: Option<&FileId>) -> (Vec<PathBuf>, Vec<(P
 }
 
 fn is_image(path: &Path) -> bool {
-    path.extension().is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+    path.extension()
+        .is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|ext| e.eq_ignore_ascii_case(ext)) || (cfg!(feature = "webp") && e.eq_ignore_ascii_case("webp")))
 }
 
 /// slimdeer's output beside an input: NAME.min.EXT.

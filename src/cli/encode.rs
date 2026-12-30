@@ -15,12 +15,19 @@ pub enum Format {
 }
 
 impl Format {
-    pub fn own(jpeg: bool) -> Self {
-        if jpeg {
-            Self::Jpeg
-        } else {
-            Self::Png
+    pub fn detect(input: &[u8]) -> Result<Self, Error> {
+        if input.starts_with(PNG_SIGNATURE) {
+            return Ok(Self::Png);
         }
+        #[cfg(feature = "jpeg")]
+        if slimdeer::jpeg::is_jpeg(input) {
+            return Ok(Self::Jpeg);
+        }
+        #[cfg(feature = "webp")]
+        if slimdeer::webp::is_webp(input) {
+            return Ok(Self::Webp);
+        }
+        Err("not a PNG, JPEG or still WebP".into())
     }
 
     pub fn named(name: &str) -> Option<Format> {
@@ -50,18 +57,19 @@ pub fn named_by(output: Option<&str>) -> Option<Format> {
 
 /// The file in `format`, its JSON report, and whether it is the input unchanged (nothing smaller
 /// kept the quality).
-pub fn encode(input: &[u8], jpeg: bool, format: Format, settings: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
-    match (format, jpeg) {
+pub fn encode(input: &[u8], source: Format, format: Format, settings: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
+    match (format, source) {
         (Format::Webp, _) => encode_webp(input, settings),
+        (_, Format::Webp) => Err("a WebP input can only be written as WebP".into()),
         (Format::Avif, _) => encode_avif(input, settings),
-        (Format::Jpeg, true) => encode_jpeg(input, settings),
-        (Format::Png, false) => {
+        (Format::Jpeg, Format::Jpeg) => encode_jpeg(input, settings),
+        (Format::Png, Format::Png) => {
             let result = slimdeer::compress(input, settings)?;
             let json = result.json();
             Ok((result.png, json, result.outcome == "original"))
         }
-        (Format::Png, true) => Err("a JPEG becomes a JPEG, WebP or AVIF, not a PNG".into()),
-        (Format::Jpeg, false) => Err("a PNG becomes a PNG, WebP or AVIF, not a JPEG".into()),
+        (Format::Png, _) => Err("a JPEG becomes a JPEG, WebP or AVIF, not a PNG".into()),
+        (Format::Jpeg, _) => Err("a PNG becomes a PNG, WebP or AVIF, not a JPEG".into()),
     }
 }
 
@@ -69,7 +77,7 @@ pub fn encode(input: &[u8], jpeg: bool, format: Format, settings: &slimdeer::Set
 fn encode_webp(input: &[u8], settings: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
     let result = slimdeer::compress_webp(input, settings)?;
     let json = result.json();
-    Ok((result.webp, json, false))
+    Ok((result.webp, json, result.mode == "original"))
 }
 
 #[cfg(not(feature = "webp"))]
@@ -87,16 +95,6 @@ fn encode_avif(input: &[u8], settings: &slimdeer::Settings) -> Result<(Vec<u8>, 
 #[cfg(not(feature = "avif"))]
 fn encode_avif(_: &[u8], _: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
     Err("this slimdeer was built without the avif feature".into())
-}
-
-#[cfg(feature = "jpeg")]
-pub fn is_jpeg(input: &[u8]) -> bool {
-    slimdeer::jpeg::is_jpeg(input)
-}
-
-#[cfg(not(feature = "jpeg"))]
-pub fn is_jpeg(_: &[u8]) -> bool {
-    false
 }
 
 #[cfg(feature = "jpeg")]
