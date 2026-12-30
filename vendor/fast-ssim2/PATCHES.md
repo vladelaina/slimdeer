@@ -57,3 +57,8 @@ bit-identical scores:
    still stream scales. Small planes avoid nested row jobs and write SIMD vertical blocks directly
    to the output. Only the remaining columns use the scalar recurrence. XYB chunks end on SIMD
    lane boundaries. The last scale skips the unused downsample.
+
+8. Opaque RGBX8 and indexed RGBX8 comparisons fill the three linear planes
+   directly from the existing sRGB table. The indexed path linearizes the
+   palette once. Independent scales run in parallel up to one million pixels
+   when cancellation is disabled. Their reduction order is unchanged.

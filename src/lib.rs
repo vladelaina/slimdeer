@@ -20,6 +20,7 @@
 pub mod apng;
 #[cfg(feature = "avif")]
 pub mod avif;
+pub mod batch;
 pub mod codec;
 mod color;
 #[cfg(feature = "jpeg")]

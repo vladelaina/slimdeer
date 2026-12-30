@@ -34,6 +34,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod groups;
 mod still;
 #[cfg(feature = "webp")]
 pub(crate) use still::WebpSearch;
@@ -42,7 +43,7 @@ use fast_ssim2::{PixelDescriptor, PixelSlice, Ssimulacra2Config, Ssimulacra2Refe
 use rgb::ComponentBytes;
 
 use crate::apng::{self, Timing};
-use crate::codec::{encode_palette, palette_size_hint};
+use crate::codec::encode_palette;
 use crate::palette::{self, fits_palette, refine_palette, wu_palette};
 use crate::remap::{prefer_neighbours, remap};
 use crate::{par, Settings, RGBA};
@@ -289,8 +290,24 @@ impl Scorer {
         self.compare(distorted, is_opaque(distorted))
     }
 
+    fn direct_rgb(&self) -> bool {
+        self.opaque && self.factor == 1 && self.w >= 8 && self.h >= 8 && self.w * self.h <= par::WORKING_PIXELS
+    }
+
+    fn compare_palette(&self, palette: &[RGBA], indices: &[u8]) -> Result<f64, BoxError> {
+        let opaque = is_opaque(palette);
+        if opaque && self.direct_rgb() {
+            return Ok(self.reference.compare_rgbx8(palette.as_bytes(), Some(indices), &ssim_config())?);
+        }
+        let pixels: Vec<RGBA> = indices.iter().map(|&i| palette[i as usize]).collect();
+        self.compare(&pixels, opaque)
+    }
+
     fn compare(&self, distorted: &[RGBA], opaque: bool) -> Result<f64, BoxError> {
         let (w, h) = (self.w * self.factor, self.h * self.factor);
+        if opaque && self.direct_rgb() && distorted.len() == w * h {
+            return Ok(self.reference.compare_rgbx8(distorted.as_bytes(), None, &ssim_config())?);
+        }
         if self.factor == 2 && self.opaque && opaque && w >= 8 && h >= 8 && distorted.len() == self.w * self.h {
             return Ok(self.reference.compare_rgbx8_2x(distorted.as_bytes(), &ssim_config())?);
         }
@@ -346,8 +363,23 @@ fn full_auto_target(search: &mut Search, variants: &[Variant]) -> Result<f64, Bo
 /// distance on the preview. Unless the plain palette copies the image: then that best is the
 /// reference, so it is scored instead.
 fn previewed_auto_target(full: &mut Search, preview: &mut Search, variants: &[Variant]) -> Result<f64, BoxError> {
-    let plain = full.plain_score()?;
-    let (preview_top, variant) = preview.top(variants)?;
+    let preview_scores = |search: &mut Search| -> Result<_, BoxError> {
+        if cfg!(feature = "parallel")
+            && search.timing.is_none()
+            && search.opaque
+            && variants == DEFAULT_VARIANTS
+            && search.pixels.len() <= crate::PREVIEW_PIXELS
+        {
+            search.initial_candidates(variants, false)?;
+        }
+        search.top(variants)
+    };
+    let (plain, (preview_top, variant)) = if cfg!(feature = "parallel") && full.timing.is_none() && full.pixels.len() <= par::WORKING_PIXELS {
+        let (full, preview) = par::join(|| full.plain_score().map_err(|e| e.to_string()), || preview_scores(preview).map_err(|e| e.to_string()));
+        (full?, preview?)
+    } else {
+        (full.plain_score()?, preview_scores(preview)?)
+    };
     let top = if plain < EXACT { plain + preview_top - preview.plain_score()? } else { full.evaluate(HIGH, variant)? };
     Ok(reference(plain, top).min(AUTO_CAP))
 }
@@ -568,6 +600,7 @@ struct Search<'p> {
     opaque: bool,
     reference: Option<Scorer>,
     prepared: Option<Arc<palette::Prepared>>,
+    use_wu: bool,
     /// The first WebP pass. Move a hit into evaluations only when this pass asks
     /// for it, so selection, extra candidates and reported counts stay local.
     previous: HashMap<(u32, Variant), Evaluation>,
@@ -584,6 +617,10 @@ struct Search<'p> {
 
 impl<'p> Search<'p> {
     fn new(pixels: &'p [RGBA], w: usize, h: usize, animation: Option<(usize, &'p Timing)>, options: &Settings) -> Self {
+        Self::empty(pixels, w, h, animation, options.clock, options.variants.iter().any(|v| v.source == Source::Wu))
+    }
+
+    fn empty(pixels: &'p [RGBA], w: usize, h: usize, animation: Option<(usize, &'p Timing)>, clock: Option<fn() -> f64>, use_wu: bool) -> Self {
         Search {
             pixels,
             w,
@@ -599,7 +636,8 @@ impl<'p> Search<'p> {
             frame_scores: Vec::new(),
             palettes: HashMap::new(),
             evaluations: HashMap::new(),
-            clock: options.clock,
+            clock,
+            use_wu,
             profile: Profile::default(),
         }
     }
@@ -732,24 +770,6 @@ impl<'p> Search<'p> {
         Ok(keys)
     }
 
-    /// `keys` by palette_size_hint, smallest first.
-    fn sorted_roughly(&mut self, mut keys: Vec<(u32, Variant)>) -> Result<Vec<(u32, Variant)>, BoxError> {
-        for &key in &keys {
-            self.candidate(key)?;
-        }
-        let t = self.tick();
-        if self.timing.is_some() {
-            keys.sort_by_cached_key(|&key| self.encoded(key).len());
-        } else {
-            keys.sort_by_cached_key(|key| {
-                let e = &self.evaluations[key];
-                palette_size_hint(&e.palette, &e.indices, self.w)
-            });
-        }
-        self.profile.encode += self.tick() - t;
-        Ok(keys)
-    }
-
     fn is_scored(&self, key: (u32, Variant)) -> bool {
         self.evaluations.get(&key).is_some_and(|e| e.score.is_some())
     }
@@ -850,8 +870,7 @@ impl<'p> Search<'p> {
         }
         self.ensure_reference()?;
         let t = self.tick();
-        let remapped: Vec<RGBA> = indices.iter().map(|&i| palette[i as usize]).collect();
-        let score = self.reference.as_ref().unwrap().compare(&remapped, is_opaque(palette))?;
+        let score = self.reference.as_ref().unwrap().compare_palette(palette, indices)?;
         self.profile.score += self.tick() - t;
         Ok(score)
     }
@@ -915,6 +934,7 @@ impl<'p> Search<'p> {
             self.evaluations.insert((colors, variant), cached);
             return Ok(());
         }
+        self.ensure_prepared();
         let prepared = self.prepared.as_deref();
         let t0 = self.tick();
         let palette_key = (colors, variant.source);

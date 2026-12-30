@@ -1,6 +1,9 @@
 //! Work split into fixed chunks, run in parallel with the `parallel` feature and combined in order,
 //! so results don't depend on the number of threads (or on having threads at all).
 
+/// Limit temporary full-image buffers when overlapping stages or retaining per-image data.
+pub const WORKING_PIXELS: usize = 1_000_000;
+
 /// Items per chunk for `chunked`.
 pub const CHUNK: usize = 1 << 14;
 
@@ -59,7 +62,6 @@ pub fn map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync + Send) -> 
 }
 
 /// `a` and `b`, at once where there are threads.
-#[cfg(feature = "webp")] // its only user
 pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
     #[cfg(feature = "parallel")]
     {

@@ -1,7 +1,6 @@
 //! Full-resolution search and the per-image state shared by WebP's two targets.
-use super::{full_auto_target, palette, par, BoxError, Report, Scorer, Search, Settings, Source, Variant, DEFAULT_VARIANTS, HIGH, REFERENCE};
+use super::{full_auto_target, par, BoxError, Report, Scorer, Search, Settings, Variant, DEFAULT_VARIANTS};
 use crate::codec::encode_palette;
-use std::sync::Arc;
 
 #[cfg(feature = "webp")]
 pub(crate) struct WebpSearch<'a> {
@@ -54,19 +53,16 @@ impl Search<'_> {
     }
 
     pub(super) fn full(&mut self, variants: &[Variant], options: &Settings) -> Result<(Vec<u8>, Report), BoxError> {
-        // Only build the median-cut checkpoint when this search will use it.
-        let needs_cut = options.target.is_none() || variants.iter().any(|v| v.source != Source::Wu);
-        if self.timing.is_none() && self.opaque && self.pixels.len() <= palette::Prepared::MAX_PIXELS && needs_cut && self.prepared.is_none() {
-            let t = self.tick();
-            let wu = variants.iter().any(|v| v.source == Source::Wu);
-            self.prepared = Some(Arc::new(palette::Prepared::new(self.pixels, self.w, self.h, wu)));
-            self.profile.quantize += self.tick() - t;
-        }
         let target = match options.target {
             Some(target) => target,
             None => {
-                if cfg!(feature = "parallel") && self.prepared.is_some() && variants == DEFAULT_VARIANTS {
-                    self.initial_candidates(variants, options)?;
+                if cfg!(feature = "parallel")
+                    && self.opaque
+                    && self.timing.is_none()
+                    && self.pixels.len() <= crate::PREVIEW_PIXELS
+                    && variants == DEFAULT_VARIANTS
+                {
+                    self.initial_candidates(variants, true)?;
                 }
                 full_auto_target(self, variants)?
             }
@@ -89,29 +85,6 @@ impl Search<'_> {
             profile: self.profile,
         };
         Ok((png, report))
-    }
-
-    /// All these full-size candidates are required by the automatic target. Keep
-    /// variants using the same palette together. Merge in deterministic order.
-    fn initial_candidates(&mut self, variants: &[Variant], options: &Settings) -> Result<(), BoxError> {
-        self.ensure_reference()?;
-        let groups: Vec<_> = std::iter::once(std::slice::from_ref(&REFERENCE)).chain(variants.chunk_by(|a, b| a.source == b.source)).collect();
-        let parts = par::map(&groups, |group| -> Result<_, String> {
-            let mut part = Search::new(self.pixels, self.w, self.h, None, options);
-            part.prepared = self.prepared.clone();
-            part.reference = self.reference.clone();
-            for &v in *group {
-                part.evaluate(HIGH, v).map_err(|e| e.to_string())?;
-            }
-            Ok(part)
-        });
-        for part in parts {
-            let part = part?;
-            self.evaluations.extend(part.evaluations);
-            self.palettes.extend(part.palettes);
-            self.profile = self.profile.plus(part.profile);
-        }
-        Ok(())
     }
 
     pub(super) fn encode_finalists(&mut self, keys: &[(u32, Variant)]) {
@@ -138,6 +111,26 @@ mod tests {
 
     fn pixels(w: usize, h: usize) -> Vec<RGBA> {
         (0..w * h).map(|i| RGBA::new((i * 7) as u8, (i / w * 13) as u8, (i % 179) as u8, 255)).collect()
+    }
+
+    #[test]
+    fn indexed_and_direct_scores_match_expanded_inputs() {
+        use rgb::ComponentBytes;
+        let (w, h) = (317, 189);
+        let source = pixels(w, h);
+        let scorer = Scorer::new(&source, w, h).unwrap();
+        let config = super::super::ssim_config();
+        for count in [7, 256] {
+            let palette = &source[..count];
+            let ids: Vec<_> = (0..w * h).map(|i| (i % count) as u8).collect();
+            let expanded: Vec<_> = ids.iter().map(|&i| palette[i as usize]).collect();
+            let input = super::super::slice(expanded.as_bytes(), w, h, true).unwrap();
+            let expected = scorer.reference.compare_with_config(&input, &config).unwrap().to_bits();
+            assert_eq!(scorer.compare_palette(palette, &ids).unwrap().to_bits(), expected);
+            assert_eq!(scorer.score(&expanded).unwrap().to_bits(), expected);
+        }
+        assert!(scorer.reference.compare_rgbx8(&[0; 4], Some(&vec![1; w * h]), &config).is_err());
+        assert!(scorer.reference.compare_rgbx8(&[0; 4], None, &config).is_err());
     }
 
     #[test]

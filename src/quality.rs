@@ -80,6 +80,12 @@ pub(crate) fn search_spread<T: Tried, E>(
     Ok(Found { best, closest, scores, tries, rounds })
 }
 
+/// With no tried qualities the first round depends only on the estimate.
+#[cfg(feature = "webp")]
+pub(crate) fn initial(estimate: f64) -> Vec<u32> {
+    round((-1, None), (101, None), 0., estimate, 1., SPREAD)
+}
+
 /// A round's qualities, strictly between `lo` (falls short) and `hi` (reaches the target), each
 /// with its score (-1 and 101: none yet): all of them when ROUND or fewer are left; while one side
 /// is unknown, ROUND qualities `spread` apart around where the target should be (a `slope` step

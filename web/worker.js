@@ -1,4 +1,4 @@
-// Runs slimdeer's WebAssembly compressor off the main thread, one file at a time: a PNG to PNG, WebP
+// Runs slimdeer's WebAssembly compressor off the main thread: a PNG to PNG, WebP
 // or AVIF, a JPEG to JPEG, WebP or AVIF. On a cross-origin isolated page (see serve.py) it loads the
 // threaded build, whose rayon pool spreads each file's quantizing, encoding, scoring and oxipng over
 // all cores; elsewhere, or with ?single, the single-threaded one. With ?avif, the build with AVIF
@@ -62,7 +62,7 @@ const ready = (async () => {
 // WebP's own limit, per side.
 const WEBP_MAX_SIDE = 16383;
 
-self.onmessage = async ({ data }) => {
+async function single(data) {
   // format: "png" or "jpeg" (a PNG's or a JPEG's own), "webp" or "avif"; no target: automatic quality;
   // no preview: slimdeer's default
   const { id, bytes, format, target, preview } = data;
@@ -101,4 +101,41 @@ self.onmessage = async ({ data }) => {
   } catch (error) {
     self.postMessage({ id, error: String(error) });
   }
+}
+
+// The page keeps pending inputs so an AVIF worker restart can replay them.
+self.onmessage = async ({ data }) => {
+  const { jobs } = data;
+  if (!jobs) return single(data);
+  const mod = await ready;
+  const format = jobs[0]?.format;
+  if (threaded && mod.compress_batch && (format === "png" || format === "webp")
+      && jobs.every(j => j.format === format && j.target == null && j.preview == null)) {
+    let results;
+    try {
+      results = mod.compress_batch(jobs.map(j => new Uint8Array(j.bytes)), format === "webp");
+    } catch {
+      // Rust rejects out-of-budget groups and animations before encoding.
+    }
+    if (results) {
+      for (const [i, result] of results.entries()) {
+        const { id } = jobs[i];
+        try {
+          const error = result.error;
+          if (error) {
+            self.postMessage({ id, error: "Error: " + error });
+          } else {
+            const file = result.file;
+            self.postMessage({ id, file, report: JSON.parse(result.report), ms: result.ms, threaded }, [file.buffer]);
+          }
+        } catch (error) {
+          self.postMessage({ id, error: String(error) });
+        } finally {
+          result.free();
+        }
+      }
+      return;
+    }
+  }
+  for (const job of jobs) await single(job);
 };

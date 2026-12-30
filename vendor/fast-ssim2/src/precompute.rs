@@ -235,6 +235,84 @@ impl Ssimulacra2Reference {
         }
     }
 
+    /// Compare packed opaque sRGB pixels, or a palette of those pixels and
+    /// one index per pixel. The fourth channel is ignored. Each channel uses
+    /// the same linearization table as the ordinary encoded input path.
+    ///
+    /// # Errors
+    /// Requires a full opaque reference of at least 8 by 8, no strips, and
+    /// matching lengths and indices. Supports cancellation.
+    pub fn compare_rgbx8(
+        &self,
+        bytes: &[u8],
+        indices: Option<&[u8]>,
+        config: &Ssimulacra2Config<'_>,
+    ) -> Result<f64, Ssimulacra2Error> {
+        use crate::pipeline::lut8::LINEAR_LUT_U8;
+        config.check_stop()?;
+        let (w, h) = (self.original_width, self.original_height);
+        if w < 8 || h < 8 || !bytes.len().is_multiple_of(4) {
+            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
+        }
+        if self.cache.has_alpha() || self.cache.is_lean() || config.strip.is_some() {
+            return Err(Ssimulacra2Error::InvalidConfiguration(
+                "RGBX8 needs a full opaque reference and no strips",
+            ));
+        }
+        if let Some(ids) = indices {
+            if ids.len() != w * h || bytes.len() > 4 * 256 ||
+                (bytes.len() < 4 * 256 && ids.iter().any(|&i| i as usize >= bytes.len() / 4)) {
+                return Err(Ssimulacra2Error::InvalidConfiguration("invalid RGBX8 palette or indices"));
+            }
+        } else if bytes.len() / 4 != w * h {
+            return Err(Ssimulacra2Error::NonMatchingImageDimensions);
+        }
+        let mut planes = core::array::from_fn(|_| vec![0.0; w * h]);
+        let fill = |(channel, plane): (usize, &mut Vec<f32>)| {
+            const BLOCK: usize = 16384;
+            let linear = |p: &[u8]| LINEAR_LUT_U8[p[channel] as usize];
+            let palette: Vec<_> = if indices.is_some() {
+                bytes.chunks_exact(4).map(linear).collect()
+            } else {
+                Vec::new()
+            };
+            let convert = |(block, dst): (usize, &mut [f32])| {
+                let start = block * BLOCK;
+                if let Some(ids) = indices {
+                    for (v, &i) in dst.iter_mut().zip(&ids[start..]) {
+                        *v = palette[i as usize];
+                    }
+                } else {
+                    for (v, pixel) in dst.iter_mut().zip(bytes[start * 4..].chunks_exact(4)) {
+                        *v = linear(pixel);
+                    }
+                }
+            };
+            #[cfg(feature = "rayon")]
+            {
+                use rayon::prelude::*;
+                plane.par_chunks_mut(BLOCK).enumerate().for_each(convert);
+            }
+            #[cfg(not(feature = "rayon"))]
+            plane.chunks_mut(BLOCK).enumerate().for_each(convert);
+        };
+        #[cfg(feature = "rayon")]
+        {
+            use rayon::prelude::*;
+            planes.par_iter_mut().enumerate().for_each(fill);
+        }
+        #[cfg(not(feature = "rayon"))]
+        planes.iter_mut().enumerate().for_each(fill);
+        self.cache.compare_linear_stack_stop(
+            0,
+            planes,
+            w,
+            h,
+            config.stop.unwrap_or(&enough::Unstoppable),
+            crate::pipeline::Kernel::from_impl(config.impl_type),
+        )
+    }
+
     /// Compare a tightly packed sRGB RGBX8 image at half the reference dimensions.
     /// The fourth byte is ignored. Nearest-neighbour doubling and linearization
     /// share one pass, using the same lookup table as the encoded path.

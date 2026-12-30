@@ -25,6 +25,8 @@
 //! its metadata dropped. Automatic quality is JPEG output's (jpeg::auto_target). The file is WebP
 //! even where it is bigger than the JPEG, since WebP is what was asked for.
 
+mod early;
+use early::{Early, FirstRound};
 use rgb::{ComponentBytes, FromSlice};
 
 use crate::codec::{self, Error};
@@ -43,8 +45,7 @@ const FIRST_PHOTO_QUALITY: f64 = 70.0;
 /// side of the target known so far.
 const SLOPE: f64 = 0.5;
 /// Above this many pixels the PNG searches and the lossy work take turns rather than run alongside,
-/// for memory: wasm32 has 4 GB, and each one's scoring holds much of it at these sizes. (A round's
-/// files are encoded at once at any size: a few bytes a pixel each, and never during a scoring.)
+/// for memory: wasm32 has 4 GB, and each one's scoring holds much of it at these sizes.
 const PARALLEL_PIXELS: usize = 8_000_000;
 /// Lossless levels (cwebp -z) every image gets, the smaller file kept: on the benchmark each wins
 /// about half the time, and between them they come within 1.6% of level 9 on the median image (3%
@@ -142,17 +143,16 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     let mut search = WebpSearch::new(input, &bitmap, settings)?;
     let shared = search.scorer();
     let reference_quality = options.reference_quality.filter(|_| settings.target.is_none());
-    let early = shared.is_some() && cfg!(feature = "parallel");
+    let early = cfg!(feature = "parallel") && (shared.is_some() || w * h <= par::WORKING_PIXELS);
     let alpha_effort = if w * h > PARALLEL_PIXELS { options.large_alpha_effort } else { options.method };
     let mut png_search = || search.compress(settings).map_err(|e| e.to_string());
     let lossy_source = || -> Result<_, String> {
         let lossies = Lossies::new(&bitmap.pixels, w, h, options, alpha_effort, shared).map_err(|e| e.to_string())?;
-        let start = tick();
-        let probe = reference_quality.filter(|_| early).map(|q| lossies.probe(q).map_err(|e| e.to_string()));
-        Ok((lossies, probe, tick() - start))
+        let ahead = if early { Early::prepare(&lossies, reference_quality, tick) } else { Early::default() };
+        Ok((lossies, ahead))
     };
     let (png, lossies) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_source) } else { (png_search(), lossy_source()) };
-    let (mut png, (lossies, probe, probe_ms)) = (png?, lossies?);
+    let (mut png, (lossies, Early { probe, probe_ms, first })) = (png?, lossies?);
     profile.png = tick() - t;
 
     let t = tick();
@@ -192,7 +192,7 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     // a lower target (alongside) is smaller still, so this one's size bounds the search safely
     let limit = if lossless.score >= target { lossless.file.len() } else { usize::MAX };
     let mut png_search = || again.then(|| search.compress(&Settings { target: Some(target), ..settings.clone() }).map_err(|e| e.to_string())).transpose();
-    let lossy_search = || lossies.search(target, limit, estimate, known, tuning(&options)).map_err(|e| e.to_string());
+    let lossy_search = || lossies.search(target, limit, estimate, known, first).map_err(|e| e.to_string());
     let (png_again, found) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_search) } else { (png_search(), lossy_search()) };
     drop(search);
     let found = found?;
@@ -263,7 +263,7 @@ fn photo_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp, Error
 
     let t = tick();
     let target = settings.target.unwrap_or_else(|| crate::jpeg::auto_target(w, h));
-    let found = lossies.search(target, usize::MAX, FIRST_PHOTO_QUALITY, Vec::new(), tuning(&options))?;
+    let found = lossies.search(target, usize::MAX, FIRST_PHOTO_QUALITY, Vec::new(), None)?;
     let lossy = found.best.or(found.closest).ok_or("no WebP quality to try")?;
     profile.lossy = tick() - t;
     let lossy_bytes = Some(lossy.file.len());
@@ -302,7 +302,7 @@ impl Lossless {
         let mut lossless = Lossless { file: Vec::new(), level: 0, score };
         let pixels = codec::decode(&png.png)?.pixels;
         let encode = |&level: &u8| libwebp::encode_lossless(pixels.as_bytes(), w, h, level);
-        if cfg!(feature = "parallel") && w * h <= crate::PREVIEW_PIXELS {
+        if cfg!(feature = "parallel") && w * h <= par::WORKING_PIXELS {
             // Keep level order on ties, independent of completion order.
             for (level, file) in FAST_LEVELS.into_iter().zip(par::map(&FAST_LEVELS, encode)) {
                 lossless.consider(file?, level);
@@ -361,8 +361,6 @@ fn tuning(options: &WebpOptions) -> libwebp::Tuning {
     libwebp::Tuning { autofilter: options.autofilter.then_some(true), ..Default::default() }
 }
 
-/// What a lossy search found: the file at the lowest quality reaching the target, the best-scoring
-/// file of those falling short, and how many files it encoded, in how many rounds.
 /// Lossy files of one image, with its YUV converted once, and scored as the PNG search scores.
 ///
 /// With translucent pixels, candidates store their alpha plane uncompressed: compressing it is much of
@@ -387,10 +385,14 @@ impl Lossies {
     }
 
     fn new(pixels: &[RGBA], w: usize, h: usize, options: WebpOptions, alpha_effort: u8, scorer: Option<Scorer>) -> Result<Self, Error> {
-        let source = libwebp::Source::new(pixels.as_bytes(), w, h, options.sharp_yuv)?;
-        let scorer = match scorer {
-            Some(scorer) => scorer,
-            None => Scorer::new(pixels, w, h)?,
+        let convert = || libwebp::Source::new(pixels.as_bytes(), w, h, options.sharp_yuv);
+        let (source, scorer) = match scorer {
+            Some(scorer) => (convert()?, scorer),
+            None if cfg!(feature = "parallel") && w * h <= par::WORKING_PIXELS => {
+                let (source, reference) = par::join(convert, || Scorer::new(pixels, w, h).map_err(|e| e.to_string()));
+                (source?, reference?)
+            }
+            None => (convert()?, Scorer::new(pixels, w, h)?),
         };
         let raw_alpha = pixels.iter().any(|p| p.a < 255);
         let mut lossies = Lossies { source, scorer, raw_alpha, alpha: None, options };
@@ -416,22 +418,24 @@ impl Lossies {
         }
     }
 
-    /// The files at these qualities, scored: encoded at once, then decoded and scored one after
-    /// another (scoring is parallel itself, and holds much memory on large images).
+    /// Small candidates can be decoded and scored as soon as each finishes.
+    /// For larger images keep only one scoring workspace live at a time.
     fn tries(&self, qualities: &[u32], tuning: libwebp::Tuning) -> Result<Vec<Lossy>, Error> {
-        let settings: Vec<libwebp::Lossy> = qualities.iter().map(|&q| self.settings(q, tuning, !self.raw_alpha)).collect();
-        let source = &self.source;
-        let files = par::map(&settings, |s| source.encode(s));
-        qualities
-            .iter()
-            .zip(files)
-            .map(|(&quality, file)| {
-                let file = file?;
-                let score = self.scorer.score(libwebp::decode(&file)?.rgba.as_rgba())?;
-                let size = file.len() - if self.raw_alpha { chunk_size(&file, b"ALPH") } else { 0 } + self.alpha.as_ref().map_or(0, Vec::len);
-                Ok(Lossy { quality, file, score, raw_alpha: self.raw_alpha, size, tuning })
-            })
-            .collect()
+        let encode = |&q: &u32| self.source.encode(&self.settings(q, tuning, !self.raw_alpha));
+        let evaluate = |quality, file: Vec<u8>| -> Result<Lossy, Error> {
+            let score = self.scorer.score(libwebp::decode(&file)?.rgba.as_rgba())?;
+            let size = file.len() - if self.raw_alpha { chunk_size(&file, b"ALPH") } else { 0 } + self.alpha.as_ref().map_or(0, Vec::len);
+            Ok(Lossy { quality, file, score, raw_alpha: self.raw_alpha, size, tuning })
+        };
+        if cfg!(feature = "parallel") && qualities.len() > 1 && self.scorer.scored_pixels() <= par::WORKING_PIXELS {
+            let candidates = par::map(qualities, |q| -> Result<_, String> {
+                let file = encode(q).map_err(|e| e.to_string())?;
+                evaluate(*q, file).map_err(|e| e.to_string())
+            });
+            return Ok(candidates.into_iter().collect::<Result<_, _>>()?);
+        }
+        let files = par::map(qualities, encode);
+        qualities.iter().zip(files).map(|(&q, file)| evaluate(q, file?)).collect()
     }
 
     /// A search candidate as it ships: its alpha plane, if any, compressed (`alpha` in place of the
@@ -454,8 +458,13 @@ impl Lossies {
     /// The lowest quality whose file scores at least `target` (quality::search), aiming first at
     /// `estimate`; `known` files count as tried, and a file that falls short and is already `limit`
     /// bytes ends it.
-    fn search(&self, target: f64, limit: usize, estimate: f64, known: Vec<Lossy>, tuning: libwebp::Tuning) -> Result<Found<Lossy>, Error> {
-        quality::search(target, limit, estimate, SLOPE, known, |qualities| self.tries(qualities, tuning))
+    fn search(&self, target: f64, limit: usize, estimate: f64, known: Vec<Lossy>, mut first: Option<FirstRound>) -> Result<Found<Lossy>, Error> {
+        quality::search(target, limit, estimate, SLOPE, known, |qualities| {
+            if let Some(round) = first.take().filter(|r| r.qualities == qualities) {
+                return round.result.map_err(Into::into);
+            }
+            self.tries(qualities, tuning(&self.options))
+        })
     }
 }
 

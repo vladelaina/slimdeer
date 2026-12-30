@@ -462,7 +462,7 @@ fn dist_scales(
     // A small pyramid fits in memory alongside the reference. Compute its
     // scales independently and collect in order for the final reduction.
     #[cfg(feature = "rayon")]
-    let parallel = w * h <= 350_000 && !stop.may_stop();
+    let parallel = w * h <= 1_000_000 && !stop.may_stop();
     #[cfg(feature = "rayon")]
     let mut work = Vec::new();
     let mut scales = Vec::with_capacity(refstack.len());

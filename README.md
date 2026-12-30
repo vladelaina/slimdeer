@@ -122,11 +122,13 @@ slimdeer --help
 
 Like `cp`, it says nothing unless something goes wrong: `-v` says what each file came to, and `--json` prints each file's report, a JSON line per file. A file that fails doesn't stop the others (slimdeer then exits 1). A name it makes up never replaces an input; `-o` can. With `-r`, a folder stands for the PNGs and JPEGs in it and every folder below it: hidden ones, linked folders, earlier `NAME.min.EXT` outputs and a `-d` folder inside it are left out, so running it again on the same folder doesn't compress them twice. Two inputs that would get the same output name are reported, not written over each other.
 
+With the default build, consecutive still PNGs can share the thread pool in groups of up to three when writing PNG or WebP. Each input must be at most one megapixel and 12 MiB. This can raise peak memory use. Writes and reports stay in input order.
+
 From source: `cargo build --release`, and the binary is `target/release/slimdeer`.
 
 ## Browser
 
-The [web app](web/) runs the same code compiled to WebAssembly. To run it locally ([web/build.sh](web/build.sh) lists the toolchain it needs):
+The [web app](web/) runs the same code compiled to WebAssembly. Its threaded build uses the same group limits for small PNGs. To run it locally ([web/build.sh](web/build.sh) lists the toolchain it needs):
 
 ```bash
 sh web/build.sh

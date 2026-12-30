@@ -230,7 +230,7 @@ pub(crate) fn best_idat(rows: &[Vec<u8>], bpp: usize) -> Vec<u8> {
     let strategies = [Strategy::Fixed(0), Strategy::Fixed(1), Strategy::Fixed(2), Strategy::Fixed(4), Strategy::Adaptive];
     let encode = |&s: &Strategy| compress_to_vec_zlib(&filter_rows(rows, bpp, s), 4);
     // Keep strategy order for equal-length files and bound concurrent deflate buffers.
-    if cfg!(feature = "parallel") && (8_192..=crate::PREVIEW_PIXELS).contains(&(rows.len() * rows.first().map_or(0, Vec::len))) {
+    if cfg!(feature = "parallel") && (8_192..=crate::par::WORKING_PIXELS).contains(&(rows.len() * rows.first().map_or(0, Vec::len))) {
         crate::par::map(&strategies, encode).into_iter().min_by_key(Vec::len).unwrap()
     } else {
         strategies.iter().map(encode).min_by_key(Vec::len).unwrap()
@@ -261,16 +261,20 @@ fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy) -> Vec<u8> {
 
 fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut Vec<u8>) {
     out.clear();
+    match kind {
+        0 => return out.extend_from_slice(row),
+        1 => {
+            out.extend_from_slice(&row[..bpp.min(row.len())]);
+            out.extend(row.iter().skip(bpp).zip(row).map(|(a, b)| a.wrapping_sub(*b)));
+            return;
+        }
+        2 => return out.extend(row.iter().zip(prev).map(|(a, b)| a.wrapping_sub(*b))),
+        _ => {}
+    }
     for i in 0..row.len() {
         let (a, b) = (if i >= bpp { row[i - bpp] } else { 0 }, prev[i]);
         let c = if i >= bpp { prev[i - bpp] } else { 0 };
-        let predicted = match kind {
-            0 => 0,
-            1 => a,
-            2 => b,
-            3 => ((a as u16 + b as u16) / 2) as u8,
-            _ => paeth(a, b, c),
-        };
+        let predicted = if kind == 3 { ((a as u16 + b as u16) / 2) as u8 } else { paeth(a, b, c) };
         out.push(row[i].wrapping_sub(predicted));
     }
 }

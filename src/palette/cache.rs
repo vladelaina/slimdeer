@@ -1,15 +1,18 @@
 //! Immutable data shared by the palette searches of one small opaque image.
 //! Build this before spawning independent searches. No worker waits for another
 //! worker to initialize a cache while running nested Rayon tasks.
-use super::{convert_counts, histogram, kmeans, median_cut, online, sort_counts, Color, Entry, PLAIN};
-use crate::{remap, RGBA};
+use super::{
+    histogram::{convert_counts, entries, histogram, sort_counts},
+    kmeans, median_cut, online, Color, Entry, MAX_ENTRIES, PLAIN,
+};
+use crate::{par, remap, RGBA};
 use std::collections::HashMap;
 
 pub(crate) struct Prepared {
     pub maps: remap::Prepared,
     pub entries: Vec<Entry>,
     pub samples: Vec<Color>,
-    ids: Vec<u16>,
+    ids: Vec<u32>,
     cuts: Cuts,
     plain: Option<Checkpoint>,
 }
@@ -23,19 +26,42 @@ struct Checkpoint {
 }
 
 impl Prepared {
-    // A pixel index fits in u16, and even 255 * 65536 is exactly representable
-    // in f32. Per-color sums therefore match the original run-based histogram.
-    pub const MAX_PIXELS: usize = 1 << 16;
+    pub const MAX_PIXELS: usize = par::WORKING_PIXELS;
+
+    // Merged entries depend on the weights, so they cannot use a pixel-to-entry index.
+    pub(super) fn has_ids(&self) -> bool {
+        !self.ids.is_empty()
+    }
 
     pub fn new(pixels: &[RGBA], w: usize, h: usize, use_wu: bool) -> Self {
         debug_assert!(pixels.len() <= Self::MAX_PIXELS && pixels.iter().all(|p| p.a == 255));
         let maps = remap::Prepared::new(pixels, w, h);
         let mut counts = histogram(pixels, None);
-        sort_counts(&mut counts);
-        let entries = convert_counts(&counts);
-        let lookup: HashMap<_, _> = counts.iter().enumerate().map(|(i, e)| (e.0, i as u16)).collect();
-        let ids = pixels.iter().map(|p| lookup[p]).collect();
-        let samples = if use_wu { online::sample_indices(pixels.len()).map(|i| maps.src[i]).collect() } else { Vec::new() };
+        let (entries, ids) = if counts.len() <= MAX_ENTRIES {
+            sort_counts(&mut counts);
+            let lookup: HashMap<_, _> = counts.iter().enumerate().map(|(i, e)| (e.0, i as u32)).collect();
+            let mut ids = vec![0; pixels.len()];
+            par::fill(&mut ids, 8192, |start, part| {
+                for (dst, p) in part.iter_mut().zip(&pixels[start..]) {
+                    *dst = lookup[p];
+                }
+            });
+            (convert_counts(&counts), ids)
+        } else {
+            (entries(counts), Vec::new())
+        };
+        let samples = if use_wu {
+            let indices: Vec<_> = online::sample_indices(pixels.len()).collect();
+            let mut colors = vec![[0.; super::DIM]; indices.len()];
+            par::fill(&mut colors, 4096, |start, part| {
+                for (dst, &i) in part.iter_mut().zip(&indices[start..]) {
+                    *dst = maps.src[i];
+                }
+            });
+            colors
+        } else {
+            Vec::new()
+        };
         let mut cuts = Cuts::default();
         let plain = (entries.len() > 256).then(|| {
             let mut entries = entries.clone();
@@ -61,9 +87,19 @@ impl Prepared {
             for e in &mut entries {
                 e.1 = 0.;
             }
-            for (&i, &weight) in self.ids.iter().zip(weights) {
-                entries[i as usize].1 += weight as f32;
+            // Preserve run boundaries and the summation order of the uncached histogram.
+            // With more than 65536 pixels the weighted totals can exceed 2^24.
+            let mut last = self.ids[0];
+            let mut run = 0f32;
+            for (&id, &weight) in self.ids.iter().zip(weights) {
+                if id != last {
+                    entries[last as usize].1 += run;
+                    last = id;
+                    run = 0.;
+                }
+                run += weight as f32;
             }
+            entries[last as usize].1 += run;
             entries.retain(|e| e.1 > 0.);
         }
         if entries.len() <= colors {
@@ -144,5 +180,21 @@ mod tests {
             }
             assert_eq!(wu_palette(&pixels, colors as usize, None), wu_palette(&pixels, colors as usize, Some(&cache)));
         }
+    }
+
+    #[test]
+    fn large_histograms_keep_weighted_runs_and_wide_indices() {
+        // More than u16::MAX distinct colors, and one total over 2^24.
+        let (w, h) = (512, 320);
+        let pixels: Vec<_> = (0..w * h)
+            .map(|i| {
+                let n = if i % 5 < 3 { 0 } else { 1 + i / 5 * 2 + i % 5 - 3 };
+                RGBA::new(n as u8, (n >> 8) as u8, (n >> 16) as u8, 255)
+            })
+            .collect();
+        let weights: Vec<_> = (0..pixels.len()).map(|i| 255 - (i % 13) as u8).collect();
+        let prepared = Prepared::new(&pixels, w, h, false);
+        assert!(prepared.entries.len() > u16::MAX as usize);
+        assert_eq!(super::super::build(&pixels, Some(&weights), 13, 2, None), super::super::build(&pixels, Some(&weights), 13, 2, Some(&prepared)));
     }
 }

@@ -4,6 +4,9 @@
 
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "threads")]
+mod batch;
+
 /// Starts the rayon thread pool (threaded build only): `await initThreadPool(n)` before compressing.
 #[cfg(feature = "threads")]
 pub use wasm_bindgen_rayon::init_thread_pool;

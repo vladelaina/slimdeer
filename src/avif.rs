@@ -24,11 +24,13 @@
 //!   unless it is sRGB's. Animated PNGs are refused.
 //! - The file: a small AVIF container of slimdeer's own (`container`).
 
+mod cache;
 use crate::codec::{self, Error};
 use crate::par;
 use crate::quality::{self, Found, Tried};
 use crate::search::{self, Scorer};
 use crate::{Settings, RGBA};
+use cache::Attempts;
 
 /// A JPEG photo's automatic target: TinyPNG's AVIF's median score on round 8's 30 photos.
 const PHOTO_TARGET: f64 = 62.3;
@@ -156,6 +158,7 @@ struct Color {
 }
 
 /// One file the search tried.
+#[derive(Clone)]
 struct Attempt {
     setting: Setting,
     quality: u32,
@@ -325,7 +328,8 @@ impl Source {
     /// once; `known` files count as tried.
     fn search(&self, setting: Setting, target: f64, known: Vec<Attempt>) -> Result<Found<Attempt>, Error> {
         let estimate = (FIRST_QUALITY + (target - PHOTO_TARGET) / SLOPE).clamp(10.0, 90.0);
-        quality::search(target, usize::MAX, estimate, SLOPE, known, |qualities| self.attempts(setting, qualities))
+        let mut attempts = Attempts::new(self, setting);
+        quality::search(target, usize::MAX, estimate, SLOPE, known, |qualities| attempts.round(qualities))
     }
 
     /// `search` for a setting whose answer should be near `quality` (another setting's): rounds of
@@ -334,7 +338,8 @@ impl Source {
     /// within 6 steps).
     fn search_near(&self, setting: Setting, target: f64, quality: u32) -> Result<Found<Attempt>, Error> {
         let estimate = (quality as f64 - 1.0).max(0.0);
-        quality::search_spread(target, usize::MAX, estimate, SLOPE, 1, Vec::new(), |qualities| self.attempts(setting, qualities))
+        let mut attempts = Attempts::new(self, setting);
+        quality::search_spread(target, usize::MAX, estimate, SLOPE, 1, Vec::new(), |qualities| attempts.round(qualities))
     }
 
     /// Speed 4's file for an image over SMALL_PIXELS, from the speed-8 search (round 8's FINAL=margin):
@@ -356,10 +361,11 @@ impl Source {
         // needed, which on round 8's photos it was 17 times in 41
         let both = ENCODED_AT_ONCE / (self.w * self.h) >= 2;
         let qualities: Vec<u32> = (start..=(start + both as u32).min(100)).collect();
-        tried.extend(self.attempts(FINAL, &qualities)?);
+        let mut attempts = Attempts::new(self, FINAL);
+        tried.extend(attempts.round(&qualities)?);
         (work.tries, work.rounds) = (work.tries + qualities.len(), work.rounds + 1);
         if tried[0].score >= target + per_step {
-            let found = quality::search(target, usize::MAX, start as f64, per_step, tried, |q| self.attempts(FINAL, q))?;
+            let found = quality::search(target, usize::MAX, start as f64, per_step, tried, |q| attempts.round(q))?;
             work.add(&found);
             return Ok(found.best.or(found.closest));
         }
@@ -371,7 +377,7 @@ impl Source {
             }
             quality += 1;
             if !tried.iter().any(|a| a.quality == quality) {
-                tried.extend(self.attempts(FINAL, &[quality])?);
+                tried.extend(attempts.round(&[quality])?);
                 (work.tries, work.rounds) = (work.tries + 1, work.rounds + 1);
             }
         }

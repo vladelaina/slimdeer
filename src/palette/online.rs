@@ -88,20 +88,16 @@ unsafe fn avx2(centers: &mut [Color], samples: impl Iterator<Item = Color>) {
             min = _mm256_min_ps(min, d);
             pos = _mm256_add_epi32(pos, _mm256_set1_epi32(8));
         }
-        let mut distances = [0.; 8];
-        let mut indices = [0i32; 8];
-        // SAFETY: the unaligned stores each write exactly eight 32-bit elements.
-        unsafe {
-            _mm256_storeu_ps(distances.as_mut_ptr(), min);
-            _mm256_storeu_si256(indices.as_mut_ptr().cast(), ids);
-        }
-        let mut lane = 0;
-        for j in 1..8 {
-            if distances[j] < distances[lane] || (distances[j] == distances[lane] && indices[j] < indices[lane]) {
-                lane = j;
-            }
-        }
-        let best = indices[lane] as usize;
+        // First reduce the distances. Among equal lanes keep the lowest original
+        // index, which can be in a later lane than the first minimum.
+        let halves = _mm_min_ps(_mm256_castps256_ps128(min), _mm256_extractf128_ps::<1>(min));
+        let pairs = _mm_min_ps(halves, _mm_movehl_ps(halves, halves));
+        let smallest = _mm_min_ss(pairs, _mm_shuffle_ps::<0x55>(pairs, pairs));
+        let tied = _mm256_cmp_ps::<_CMP_EQ_OQ>(min, _mm256_set1_ps(_mm_cvtss_f32(smallest)));
+        let candidates = _mm256_blendv_epi8(_mm256_set1_epi32(i32::MAX), ids, _mm256_castps_si256(tied));
+        let halves = _mm_min_epi32(_mm256_castsi256_si128(candidates), _mm256_extracti128_si256::<1>(candidates));
+        let pairs = _mm_min_epi32(halves, _mm_srli_si128::<8>(halves));
+        let best = _mm_cvtsi128_si32(_mm_min_epi32(pairs, _mm_srli_si128::<4>(pairs))) as usize;
         counts[best] += 1;
         let rate = 1.0 / (counts[best] as f32).sqrt();
         for k in 0..3 {

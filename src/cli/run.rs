@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -16,6 +16,9 @@ use super::{
     tools::{score, upscale},
     usage_error, Error,
 };
+
+mod batch;
+type Encoded = (Vec<u8>, String, bool);
 
 impl Command {
     /// Runs it; the exit code.
@@ -48,12 +51,7 @@ impl Command {
         let (inputs, mut failed) = self.inputs();
         let mut files =
             Files { inputs: inputs.iter().filter(|input| !input.is_stdin()).filter_map(|input| file_id(&input.path)).collect(), outputs: HashMap::new() };
-        for input in &inputs {
-            if let Err(e) = self.compress(input, &mut files) {
-                eprintln!("slimdeer: {}: {e}", input.name());
-                failed = true;
-            }
-        }
+        failed |= self.process_inputs(&inputs, &mut files);
         failed as i32
     }
 
@@ -84,43 +82,21 @@ impl Command {
         (inputs, failed)
     }
 
-    /// One file: compressed, written, and reported as asked.
-    fn compress(&self, input: &Input, files: &mut Files) -> Result<(), Error> {
-        let start = Instant::now();
-        let bytes = if input.is_stdin() {
-            let mut bytes = Vec::new();
-            io::stdin().read_to_end(&mut bytes).map_err(plain)?;
-            bytes
-        } else {
-            fs::read(&input.path).map_err(plain)?
-        };
-        let jpeg = is_jpeg(&bytes);
+    fn compress(&self, input: &Input, files: &mut Files, start: Instant, bytes: &[u8]) -> Result<(), Error> {
+        let jpeg = is_jpeg(bytes);
         if !jpeg && !bytes.starts_with(PNG_SIGNATURE) {
             return Err("not a PNG or a JPEG".into());
         }
         let own = if jpeg { Format::Jpeg } else { Format::Png };
         let format = self.format.or(named_by(self.output.as_deref())).unwrap_or(own);
         let destination = destination(input, self.output.as_deref(), self.dir.as_deref(), format, format == own);
-        match &destination {
-            Destination::Stdout if io::stdout().is_terminal() => {
-                return Err("an image can't go to the terminal: redirect stdout, or use -o".into());
-            }
-            Destination::File(path, checked) => {
-                if let Some(id) = file_id(path) {
-                    if let Some(owner) = files.outputs.get(&id) {
-                        return Err(format!("{} is already {owner}'s output; give one of them another name or folder", path.display()).into());
-                    }
-                    if *checked && files.inputs.contains(&id) {
-                        if file_id(&input.path).as_ref() == Some(&id) {
-                            return Err(format!("{} would replace the input; name another with -o", path.display()).into());
-                        }
-                        return Err(format!("{} is another input, which this would replace", path.display()).into());
-                    }
-                }
-            }
-            _ => {}
-        }
-        let (output, report, unchanged) = encode(&bytes, jpeg, format, &self.settings)?;
+        files.check(input, &destination)?;
+        let encoded = encode(bytes, jpeg, format, &self.settings)?;
+        self.write(input, files, destination, start, bytes.len(), encoded)
+    }
+
+    fn write(&self, input: &Input, files: &mut Files, destination: Destination, start: Instant, bytes: usize, encoded: Encoded) -> Result<(), Error> {
+        let (output, report, unchanged) = encoded;
         match &destination {
             Destination::Stdout => io::stdout().lock().write_all(&output).map_err(plain)?,
             Destination::File(path, _) => {
@@ -137,11 +113,11 @@ impl Command {
         }
         if self.verbose {
             let seconds = start.elapsed().as_secs_f64();
-            eprintln!("{}", verbose_line(&input.name(), &destination.shown(), bytes.len(), output.len(), unchanged, seconds));
+            eprintln!("{}", verbose_line(&input.name(), &destination.shown(), bytes, output.len(), unchanged, seconds));
         }
         if self.json {
             let name = if input.is_stdin() { "-".into() } else { input.path.display().to_string() };
-            println!("{}", json_line(&report, &name, &destination.name(), bytes.len()));
+            println!("{}", json_line(&report, &name, &destination.name(), bytes));
         }
         Ok(())
     }
@@ -158,4 +134,29 @@ struct Files {
 /// Whether `a` and `b` are the same folder, however each is spelt; not if either doesn't exist.
 fn same_folder(a: &Path, b: &Path) -> bool {
     file_id(a).is_some_and(|a| file_id(b) == Some(a))
+}
+
+impl Files {
+    fn check(&self, input: &Input, destination: &Destination) -> Result<(), Error> {
+        match destination {
+            Destination::Stdout if io::stdout().is_terminal() => {
+                return Err("an image can't go to the terminal: redirect stdout, or use -o".into());
+            }
+            Destination::File(path, checked) => {
+                if let Some(id) = file_id(path) {
+                    if let Some(owner) = self.outputs.get(&id) {
+                        return Err(format!("{} is already {owner}'s output; give one of them another name or folder", path.display()).into());
+                    }
+                    if *checked && self.inputs.contains(&id) {
+                        if file_id(&input.path).as_ref() == Some(&id) {
+                            return Err(format!("{} would replace the input; name another with -o", path.display()).into());
+                        }
+                        return Err(format!("{} is another input, which this would replace", path.display()).into());
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }

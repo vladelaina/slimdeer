@@ -265,3 +265,23 @@ fn outputs_differing_in_case_dont_overwrite_each_other() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn batch_keeps_report_order_and_continues_after_a_decode_error() {
+    let dir = folder("batch-order", &["z.png", "broken.png", "a.png", "last.png"]);
+    let mut broken = sample();
+    broken.truncate(33);
+    fs::write(dir.join("broken.png"), broken).unwrap();
+    let run = slimdeer(&dir, &["--json", "z.png", "broken.png", "a.png", "last.png"]);
+    assert_eq!(run.status.code(), Some(1));
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3);
+    for (line, name) in lines.iter().zip(["z.png", "a.png", "last.png"]) {
+        assert!(line.contains(name), "{line}");
+    }
+    assert!(String::from_utf8_lossy(&run.stderr).contains("broken.png"));
+    assert!(!dir.join("broken.min.png").exists());
+    assert_eq!(fs::read(dir.join("z.min.png")).unwrap(), fs::read(dir.join("last.min.png")).unwrap());
+    fs::remove_dir_all(&dir).unwrap();
+}

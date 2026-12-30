@@ -702,15 +702,16 @@ function startPool() {
   const n = threaded ? 1 : Math.max(1, Math.min(4, CORES - 1));
   pool = Array.from({ length: n }, () => {
     const options = [threaded ? "" : "single", avif ? "avif" : ""].filter(Boolean).join("&");
-    const slot = { worker: new Worker(options ? `worker.js?${options}` : "worker.js", { type: "module" }), busy: true };
+    const slot = { worker: new Worker(options ? `worker.js?${options}` : "worker.js", { type: "module" }), busy: true, remaining: 0 };
     slot.worker.onmessage = ({ data }) => {
       if (data.type === "ready") {
         clearTimeout(slot.timer);
         slot.busy = false;
         return pump();
       }
-      slot.busy = false;
       const job = pending.get(data.id);
+      if (!job || !pool.includes(slot)) return;
+      slot.busy = --slot.remaining > 0;
       pending.delete(data.id);
       job.resolve(data);
       pump();
@@ -726,19 +727,43 @@ function startPool() {
     return slot;
   });
 }
-function pump() {
+// While a selection is being read, give its next small image a chance
+// to join the same batch. Never delay a single-file selection.
+let readingGroups = 0, batchTimer;
+async function readGroup(multiple, read) {
+  if (!multiple) return read();
+  readingGroups++;
+  try { await read(); }
+  finally { readingGroups--; pump(); }
+}
+function pump(flush = false) {
   for (const slot of pool) {
     if (slot.busy || !queue.length) continue;
-    const job = queue.shift();
+    const first = queue[0];
+    if (threaded && readingGroups && !flush && first.batchable && queue.length < 3
+        && queue.every(job => job.batchable && job.format === first.format)) {
+      batchTimer ??= setTimeout(() => pump(true), 50);
+      return;
+    }
+    clearTimeout(batchTimer);
+    batchTimer = undefined;
+    const batch = [queue.shift()];
+    if (threaded && first.batchable) {
+      while (batch.length < 3 && queue[0]?.batchable && queue[0].format === first.format) batch.push(queue.shift());
+    }
     slot.busy = true;
-    pending.set(job.key, job);
-    slot.worker.postMessage({ id: job.key, bytes: job.bytes, format: job.format });
-    job.started();
+    slot.remaining = batch.length;
+    const jobs = batch.map(job => {
+      pending.set(job.key, job);
+      return { id: job.key, bytes: job.bytes, format: job.format };
+    });
+    slot.worker.postMessage(jobs.length === 1 ? jobs[0] : { jobs });
+    for (const job of batch) job.started();
   }
 }
-const run = (key, bytes, format, started) => new Promise((resolve) => {
+const run = (key, bytes, format, batchable, started) => new Promise((resolve) => {
   if (poolError) return resolve({ error: poolError });
-  queue.push({ key, bytes: bytes.slice(0), format, resolve, started });
+  queue.push({ key, bytes: bytes.slice(0), format, batchable, resolve, started });
   if (format === "avif" && !avif) {
     // onto AVIF's build: the files being compressed start again there
     avif = true;
@@ -750,7 +775,7 @@ const run = (key, bytes, format, started) => new Promise((resolve) => {
     pending.clear();
     startPool();
   }
-  pump();
+  queueMicrotask(pump);
 });
 
 /* ---------- files ---------- */
@@ -782,7 +807,9 @@ function enter(f) {
 
 async function compress(f, to) {
   const j = (f.jobs[to] ??= { status: "queued" });
-  const data = await run(`${f.id}:${to}`, f.bytes, to, () => {
+  const batchable = !f.jpeg && (to === "png" || to === "webp") && f.width > 0 && f.height > 0
+    && f.width * f.height <= 1e6 && f.size <= 12 * 1024 * 1024 && (to !== "webp" || Math.max(f.width, f.height) <= 16383);
+  const data = await run(`${f.id}:${to}`, f.bytes, to, batchable, () => {
     j.status = "busy";
     render();
   });
@@ -1003,7 +1030,7 @@ function renderNote() {
   const names = { png: "PNG", webp: "WebP", jpeg: "JPEG", avif: "AVIF" };
   const outputs = [...new Set(files.filter((x) => !x.refused).map((x) => names[output(x)]))];
   const status = files.length
-    ? poolError || `Compressing in WebAssembly on this device (${threaded ? `one file at a time on ${CORES} threads` : `${pool.length} parallel worker${pool.length > 1 ? "s" : ""}, one file each`}). Quality is picked per image, about what TinyPNG's ${outputs.join(" and ")} would be, at most 90.`
+    ? poolError || `Compressing in WebAssembly on this device (${threaded ? `up to three small PNGs at a time on ${CORES} threads` : `${pool.length} parallel worker${pool.length > 1 ? "s" : ""}, one file each`}). Quality is picked per image, about what TinyPNG's ${outputs.join(" and ")} would be, at most 90.`
     : "";
   $("#note").innerHTML = (skipped ? `<span class="err">${esc(skipped)}</span> ` : "") + esc(status);
 }
@@ -1029,11 +1056,14 @@ addEventListener("drop", (e) => {
   const items = [...(e.dataTransfer?.items || [])].filter((i) => i.kind === "file").map((i) => i.webkitGetAsEntry?.() || i.getAsFile()).filter(Boolean);
   if (items.length) {
     table.scrollIntoView({ behavior: "smooth", block: "center" });
-    readDropped(items);
+    readGroup(items.length > 1 || items[0].isDirectory, () => readDropped(items));
   }
 });
 document.querySelectorAll("[data-pick]").forEach((b) => (b.onclick = () => $("#file").click()));
-$("#file").addEventListener("change", (e) => { readFiles(e.target.files); });
+$("#file").addEventListener("change", (e) => {
+  const list = [...e.target.files];
+  readGroup(list.length > 1, () => readFiles(list));
+});
 
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 /** "png" or "jpeg" by a file's first bytes (its name may say otherwise), else null. */
@@ -1051,7 +1081,7 @@ async function readFile(file) {
 }
 async function readFiles(list) {
   skipped = "";
-  for (const file of [...list]) await readFile(file);
+  for (const file of list) await readFile(file);
   $("#file").value = "";
 }
 
