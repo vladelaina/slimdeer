@@ -2,6 +2,7 @@
 
 python bench/webp_devices.py OLD_EXE NEW_EXE SOURCE_DIR NEW_RESULTS_DIR [--old-fast] [--batch-trials N]
 Use --old-fast to compare a previous fast build with the new full and fast modes.
+Check the new build's fast and full outputs and reports separately for each device.
 Uses a new process for every trial. The first batch warms caches only.
 """
 import argparse
@@ -16,6 +17,24 @@ from pathlib import Path
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_equal(rows, seen):
+    def stable(report):
+        return {k: stable(v) if isinstance(v, dict) else v for k, v in report.items()
+                if k not in ("ms", "file_ms", "output")}
+
+    for row in rows:
+        if row["mode"] not in ("fast", "full"):
+            continue
+        for report in row["files"]:
+            key = row["device"], report["input"]
+            current = stable(report)  # includes the output SHA-256
+            expected = seen.setdefault(key, current)
+            if current != expected:
+                fields = sorted(k for k in current.keys() | expected.keys()
+                                if k not in current or k not in expected or current[k] != expected[k])
+                raise RuntimeError(f"WebP mismatch for {key} at trial {row['trial']} ({row['mode']}): {fields}")
 
 
 def run(exe, device, mode, dest, files, trial, batch):
@@ -77,6 +96,7 @@ def main(old, new, source, dest, old_fast=False, batch_trials=3):
     versions = {baseline: old.resolve(), "full": new.resolve(), "fast": new.resolve()}
     variants = [(mode, device) for mode in versions for device in ("cpu", "gpu")]
     rows = []
+    seen = {}
     data = {"sources": sources, "executables": {k: digest(v) for k, v in versions.items()}, "runs": rows}
 
     def record(files, trial, batch, offset, reverse=False):
@@ -86,6 +106,7 @@ def main(old, new, source, dest, old_fast=False, batch_trials=3):
         for mode, device in order:
             rows.append(run(versions[mode], device, mode, dest, files, trial, batch))
         (dest / "timing.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+        check_equal(rows[-len(order):], seen)
 
     record(pictures, 0, True, 0)
     for i in range(5):

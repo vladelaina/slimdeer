@@ -370,13 +370,13 @@ fn reference_of(source: &PixelSlice<'_>, lean: bool) -> Result<Ssimulacra2Refere
 }
 
 pub fn run(pixels: &[RGBA], w: usize, h: usize, options: &Settings) -> Result<(Vec<u8>, Report), BoxError> {
-    run_frames(pixels, w, h, None, options)
+    run_frames(pixels, w, h, None, options, None)
 }
 
 /// `run` for an animation: `frames` canvases of `w` × `h` in `pixels`, written as an APNG with
 /// `timing` (see the module docs).
 pub fn run_animation(pixels: &[RGBA], w: usize, h: usize, frames: usize, timing: &Timing, options: &Settings) -> Result<(Vec<u8>, Report), BoxError> {
-    run_frames(pixels, w, h, Some((frames, timing)), options)
+    run_frames(pixels, w, h, Some((frames, timing)), options, None)
 }
 
 /// The target `run` aims at without Settings::target (see the module docs), without the search
@@ -445,7 +445,14 @@ fn searched_variants(pixels: &[RGBA], options: &Settings) -> Vec<Variant> {
     }
 }
 
-fn run_frames(pixels: &[RGBA], w: usize, h: usize, animation: Option<(usize, &Timing)>, options: &Settings) -> Result<(Vec<u8>, Report), BoxError> {
+fn run_frames(
+    pixels: &[RGBA],
+    w: usize,
+    h: usize,
+    animation: Option<(usize, &Timing)>,
+    options: &Settings,
+    mut cache: Option<&mut [still::SourceCache; 2]>,
+) -> Result<(Vec<u8>, Report), BoxError> {
     let variants = searched_variants(pixels, options);
     let (k, picked) = match animation {
         None => (preview_factor(w, h, options.preview_pixels), None),
@@ -483,6 +490,10 @@ fn run_frames(pixels: &[RGBA], w: usize, h: usize, animation: Option<(usize, &Ti
     // the preview's timing only sizes its candidates, to rank them
     let preview_timing = picked.as_ref().map(|frames| Timing { delays: vec![(1, 10); frames.len()], plays: 0, default_image: false });
     let mut preview = Search::new(&small, sw, sh, picked.as_ref().map(|f| f.len()).zip(preview_timing.as_ref()), options);
+    if let Some([source, reduced]) = cache.as_deref_mut() {
+        source.swap(&mut full);
+        reduced.swap(&mut preview);
+    }
     let target = match options.target {
         Some(target) => target,
         None => previewed_auto_target(&mut full, &mut preview, &variants)?,
@@ -533,7 +544,9 @@ fn run_frames(pixels: &[RGBA], w: usize, h: usize, animation: Option<(usize, &Ti
     } else if found.is_empty() {
         // out of checks short of the target: the smallest file within MISS_SLACK of it, else the best
         // score seen (an extra only if worth it)
-        let tried: Vec<(u32, Variant)> = full.scored().filter(|k| !EXTRAS.contains(&k.1)).collect();
+        let mut tried: Vec<(u32, Variant)> = full.scored().filter(|k| !EXTRAS.contains(&k.1)).collect();
+        // Equal sizes or scores must not depend on randomized HashMap iteration.
+        tried.sort_by_key(|&(colors, v)| (variants.iter().position(|&variant| variant == v).unwrap_or(variants.len()), colors));
         let near: Vec<(u32, Variant)> = tried.iter().copied().filter(|k| full.evaluations[k].score.is_some_and(|s| s >= target - MISS_SLACK)).collect();
         if near.is_empty() {
             let best = *tried.iter().max_by(|a, b| full.evaluations[a].score.partial_cmp(&full.evaluations[b].score).unwrap()).unwrap();
@@ -562,6 +575,10 @@ fn run_frames(pixels: &[RGBA], w: usize, h: usize, animation: Option<(usize, &Ti
         preview_frames: picked.map_or(0, |f| f.len()),
         profile: preview.profile.plus(full.profile),
     };
+    if let Some([source, reduced]) = cache {
+        source.swap(&mut full);
+        reduced.swap(&mut preview);
+    }
     Ok((png, report))
 }
 

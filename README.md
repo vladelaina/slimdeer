@@ -114,7 +114,7 @@ slimdeer photo.jpg                 # photo.min.jpg, at a quality picked for it
 slimdeer *.png -d dist             # dist/NAME.png for each
 slimdeer -r assets -d dist         # PNG, JPEG and still WebP files under assets, into the same folders under dist
 slimdeer --device gpu -v shot.webp # shot.min.webp, with GPU processing and per-file timing
-slimdeer --webp-fast -r photos -d dist --format webp  # automatic WebP quality, faster on detailed photos
+slimdeer --webp-fast -r photos -d dist --format webp  # reuse work in the full WebP search
 slimdeer logo.png --format webp    # logo.min.webp (also avif; from a PNG or a JPEG)
 slimdeer in.png -o out.avif        # out.avif, the format as its name says
 slimdeer shot.png --target 90      # a fixed SSIMULACRA2 score: 90 looks lossless, 70 is high quality
@@ -126,15 +126,11 @@ The CLI stays quiet on success. Use `-v` for sizes and per-file times or `--json
 
 Still WebP inputs stay WebP. The search compares a palette version and lossy WebP against the decoded original, preserving any ICC profile. It keeps the original bytes if the candidate is larger or falls short of the quality target. Animated WebP input is unsupported.
 
-With `--webp-fast` or `settings.webp.fast = true`, automatic WebP compression can skip the palette search on detailed opaque PNG and still WebP inputs. Images with transparency, either side below 128 pixels or a fixed `--target` keep the full search.
+With `--webp-fast` or `settings.webp.fast = true`, the encoder uses the same quality target, palette comparison, lossy candidates and selection rules as the default WebP search. On the same build and device with the same settings, both modes are designed to produce byte-identical WebP files. The JSON reports include the same candidate details. Output paths and elapsed times can differ.
 
-The encoder samples 8,192 pixels at reproducible, varying offsets. It checks color variety, texture in both directions and whether strong edges line up on a regular grid. This helps distinguish photos from repeated colors with added noise. For images with very few moderate edges, it also checks for gradual changes in average color between nearby patches.
+For images up to one megapixel at the default preview setting, fast mode can reuse the source scoring data and palettes if the automatic target changes. The original and the preview have separate caches. Each pass ranks and verifies its own candidates. The encoder can also prepare lossless WebP while optimizing the palette PNG, reusing the result only when its decoded pixels match the final PNG. These optimizations can increase peak memory use. Time savings depend on the image and how much work the searches share.
 
-A quality-70 WebP must score at least 70 against the original. The encoder compares its size with the compressed image data in the input (excluding metadata) and a size estimate from 64 small brightness patches. For richly textured photos these must exceed 1.75 and 2.5 times the quality-70 size, respectively. Other eligible images need larger margins (2 and 3 times, or 8 and 6 times for sparse detail). When the palette is skipped, the reference score capped at 90 becomes the target and the usual lossy search continues.
-
-For small images the parallel fast search can defer quality 74 while testing 66 and 70. If either lower quality reaches the final target, 74 cannot win. Otherwise the encoder can try 71 through 73 alongside 74 and reuse those results if the search asks for them.
-
-Skipping the palette can miss a smaller file or change the automatic target. The full search remains the default. When the shortcut is used, `--json` reports `null` for `png`, `lossless_bytes`, `lossless_level` and the palette comparison `reference`. The reference timing can overlap the lossy search.
+Earlier versions of `--webp-fast` could skip the palette comparison based on sampling. The current version always performs that comparison for PNG and still WebP inputs. Photos that used to bypass it can take longer.
 
 With the default build, consecutive still PNGs, JPEGs and still WebPs can share the thread pool in groups of up to three. Each input must be at most one megapixel and 12 MiB. This can raise peak memory use. Writes and reports stay in input order. Each file's time includes waiting for the group. For throughput, divide elapsed time for the command by the number of images.
 
@@ -148,7 +144,7 @@ The default native build includes the `gpu` feature and loads OpenCL only on req
 
 Use `-v` to see the selected GPU and its initialization time. File timings include reads and writes and exclude the one-time OpenCL initialization, which can outweigh the savings on a single image. Pass multiple files in one invocation to share that cost. GPU reductions can differ slightly in the last digits of a score, which can affect close decisions. Run `cargo test --release --test gpu -- --ignored` on a supported machine to compare both modes.
 
-To compare two builds on the same still WebPs, run `python bench/webp_devices.py OLD_EXE NEW_EXE SOURCE_DIR NEW_RESULTS_DIR`. Add `--old-fast` to use the older build's fast mode as the baseline. The script saves per-trial reports, file hashes and median times for CPU and GPU, including process startup. It runs one warm-up batch per configuration, five single-image trials per file and three timed batches. Use `--batch-trials 12` for a longer comparison with alternating run order.
+To compare two builds on the same still WebPs, run `python bench/webp_devices.py OLD_EXE NEW_EXE SOURCE_DIR NEW_RESULTS_DIR`. Add `--old-fast` to use the older build's fast mode as the baseline. The script checks that the new build's fast and full results agree on each device, including output hashes and report fields other than timings and output paths. It saves per-trial reports and median times including process startup. It runs one warm-up batch per configuration, five single-image trials per file and three timed batches. Use `--batch-trials 12` for a longer comparison with alternating run order.
 
 ## Browser
 

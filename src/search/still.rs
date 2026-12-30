@@ -2,11 +2,32 @@
 use super::{full_auto_target, par, BoxError, Report, Scorer, Search, Settings, Variant, DEFAULT_VARIANTS};
 use crate::codec::{encode_candidate, encode_palette};
 
+/// State determined entirely by one pixel grid, independent of the target.
+/// Leave evaluations, scores, rankings and counters in the individual pass.
+/// In particular, a scored candidate from the first pass must not consume a
+/// verification step or influence the fallback choice in the second.
+#[derive(Default)]
+pub(super) struct SourceCache {
+    reference: Option<Scorer>,
+    prepared: Option<std::sync::Arc<crate::palette::Prepared>>,
+    palettes: std::collections::HashMap<(u32, super::Source), Vec<crate::RGBA>>,
+}
+
+impl SourceCache {
+    pub(super) fn swap(&mut self, search: &mut Search<'_>) {
+        std::mem::swap(&mut self.reference, &mut search.reference);
+        std::mem::swap(&mut self.prepared, &mut search.prepared);
+        std::mem::swap(&mut self.palettes, &mut search.palettes);
+    }
+}
+
 #[cfg(feature = "webp")]
 pub(crate) struct WebpSearch<'a> {
     input: Option<&'a [u8]>,
     bitmap: &'a crate::codec::Bitmap,
     full: Option<Search<'a>>,
+    // Separate caches for the original grid and the downscaled preview.
+    grids: Option<Box<[SourceCache; 2]>>,
 }
 
 #[cfg(feature = "webp")]
@@ -14,34 +35,42 @@ impl<'a> WebpSearch<'a> {
     pub fn new(input: Option<&'a [u8]>, bitmap: &'a crate::codec::Bitmap, options: &Settings) -> Result<Self, BoxError> {
         let (w, h) = (bitmap.width, bitmap.height);
         let mut full = None;
-        // A preview has its own pixel grid and target-dependent ranking. Keep
-        // the ordinary independent searches there and bound retained indices.
+        let mut grids = None;
         if w * h <= crate::PREVIEW_PIXELS && super::preview_factor(w, h, options.preview_pixels) == 1 {
             let mut search = Search::new(&bitmap.pixels, w, h, None, options);
             search.ensure_reference()?;
             full = Some(search);
+        } else if options.webp.fast && options.preview_pixels == crate::PREVIEW_PIXELS && w * h <= par::WORKING_PIXELS {
+            let mut cache = Box::<[SourceCache; 2]>::default();
+            cache[0].reference = Some(Scorer::on_device(&bitmap.pixels, w, h, options.device)?);
+            grids = Some(cache);
         }
-        Ok(Self { input, bitmap, full })
+        Ok(Self { input, bitmap, full, grids })
     }
 
     pub fn scorer(&self) -> Option<Scorer> {
-        self.full.as_ref()?.reference.clone()
+        self.full.as_ref().and_then(|s| s.reference.clone()).or_else(|| self.grids.as_ref()?[0].reference.clone())
     }
 
-    pub fn compress(&mut self, options: &Settings) -> Result<crate::Compressed, BoxError> {
+    fn searched(&mut self, options: &Settings) -> Result<(Vec<u8>, Report), BoxError> {
         let Some(search) = self.full.as_mut() else {
-            return crate::compress_decoded(self.input, self.bitmap, options);
+            let image = self.bitmap;
+            return super::run_frames(&image.pixels, image.width, image.height, None, options, self.grids.as_deref_mut());
         };
         if !search.evaluations.is_empty() {
             search.previous = std::mem::take(&mut search.evaluations);
             search.profile = Default::default();
         }
         let variants = super::searched_variants(search.pixels, options);
-        let (searched, report) = search.full(&variants, options)?;
+        search.full(&variants, options)
+    }
+
+    pub fn compress(&mut self, options: &Settings) -> Result<crate::Compressed, BoxError> {
+        let (searched, report) = self.searched(options)?;
         crate::finish_still(self.input, self.bitmap, &searched, report, options)
     }
 
-    /// On a bounded preview search the first palette PNG can be read while
+    /// On bounded images the first palette PNG can be read while
     /// oxipng optimizes it. The caller must validate it against the final PNG.
     pub fn compress_ahead<T: Send>(
         &mut self,
@@ -49,15 +78,11 @@ impl<'a> WebpSearch<'a> {
         ahead: impl FnOnce(&[u8]) -> Option<T> + Send,
     ) -> Result<(crate::Compressed, Option<T>), BoxError> {
         let (w, h) = (self.bitmap.width, self.bitmap.height);
-        if !cfg!(feature = "parallel")
-            || self.full.is_some()
-            || w * h <= crate::PREVIEW_PIXELS
-            || w * h > par::WORKING_PIXELS
-            || options.preview_pixels != crate::PREVIEW_PIXELS
-        {
+        let overlap = options.webp.fast || w * h > crate::PREVIEW_PIXELS;
+        if !overlap || !par::can_overlap() || w * h > par::WORKING_PIXELS || options.preview_pixels != crate::PREVIEW_PIXELS {
             return Ok((self.compress(options)?, None));
         }
-        let (searched, report) = super::run(&self.bitmap.pixels, w, h, options)?;
+        let (searched, report) = self.searched(options)?;
         let (png, candidate) =
             par::join(|| crate::finish_still(self.input, self.bitmap, &searched, report, options).map_err(|e| e.to_string()), || ahead(&searched));
         Ok((png?, candidate))
@@ -221,5 +246,25 @@ mod tests {
         assert_eq!(reused.json(), independent.json());
         assert_eq!(reused.report.score.to_bits(), independent.report.score.to_bits());
         assert_eq!(reused.png, independent.png);
+    }
+
+    #[cfg(feature = "webp")]
+    #[test]
+    fn preview_reuses_sources_but_restarts_ranking_for_the_second_target() {
+        let (width, height) = (701, 501);
+        let bitmap = crate::codec::Bitmap { pixels: pixels(width, height), width, height };
+        let mut options = Settings::default();
+        options.webp.fast = true;
+        let mut shared = WebpSearch::new(None, &bitmap, &options).unwrap();
+        let first = shared.compress(&options).unwrap();
+        assert!(first.report.preview > 1);
+        let grids = shared.grids.as_ref().unwrap();
+        assert!(grids.iter().all(|g| g.reference.is_some() && !g.palettes.is_empty()));
+        let second = Settings { target: Some(first.report.target - 5.0), ..options };
+        let reused = shared.compress(&second).unwrap();
+        let independent = crate::compress_decoded(None, &bitmap, &second).unwrap();
+        assert_eq!(reused.json(), independent.json());
+        assert_eq!(reused.report.score.to_bits(), independent.report.score.to_bits());
+        assert!(reused.png == independent.png);
     }
 }

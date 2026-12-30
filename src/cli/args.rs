@@ -29,8 +29,7 @@ Options:
                        below it; -d's folder gets the same layout
       --format FORMAT  png, jpeg, webp or avif [default: the input's, or -o's]
                        (a PNG can't become a JPEG, nor a JPEG a PNG)
-      --webp-fast      Allow skipping the palette search for detailed opaque
-                       images at automatic WebP quality
+      --webp-fast      Reuse WebP search work without changing the output
       --device DEVICE  Search on cpu (default) or gpu (OpenCL)
       --target T       The SSIMULACRA2 score to keep, 0 to 100: 90 looks lossless,
                        70 is high quality [default: auto, about TinyPNG's, per image]

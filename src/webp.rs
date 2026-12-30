@@ -7,8 +7,8 @@
 //! default settings), and where that is smaller, its score becomes the target (at most 90, as for
 //! PNG) and the PNG search runs again for it where its palette might win (PALETTE_REACH).
 //!
-//! With WebpOptions::fast, detailed opaque images can skip the palette when the
-//! reference scores at least 70. The probe then sets the target directly.
+//! Both modes use the same palette, target and candidate selection. Fast mode
+//! shares more of the work between searches on bounded images.
 //!
 //! - Lossless: the PNG's own pixels (the palette image, or the source where the PNG kept it) as
 //!   lossless WebP. Same pixels, same score; libwebp's palette coding beats oxipng's PNG by 2–31%.
@@ -29,7 +29,6 @@
 //! even where it is bigger than the JPEG, since WebP is what was asked for.
 
 mod early;
-mod fast;
 mod lossless;
 use early::Early;
 use lossless::Lossless;
@@ -71,7 +70,7 @@ pub struct CompressedWebp {
     /// The score the file had to reach (see the module).
     pub target: f64,
     /// The PNG whose pixels made the lossless candidate (`compress`'s, at `target` where the PNG
-    /// search ran for it). None for JPEG or when fast mode skips the palette.
+    /// search ran for it). None for JPEG.
     pub png: Option<Compressed>,
     /// "lossy", "lossless" or "original" for a WebP input kept unchanged.
     pub mode: &'static str,
@@ -95,7 +94,6 @@ pub struct CompressedWebp {
 /// Where the time went, in milliseconds (zeros when Settings::clock is None). The lossy search runs
 /// alongside the PNG search for the reference's target, when there is one: `lossy` is them both.
 /// On small images the reference probe can overlap the initial PNG search.
-/// With fast mode the probe and predicted rounds can be included in `lossy`.
 /// For a JPEG, `png` is decoding it.
 #[derive(Default)]
 pub struct Profile {
@@ -164,54 +162,24 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     let reference_quality = options.reference_quality.filter(|_| settings.target.is_none());
     let early = cfg!(feature = "parallel") && (shared.is_some() || w * h <= par::WORKING_PIXELS);
     let alpha_effort = if w * h > PARALLEL_PIXELS { options.large_alpha_effort } else { options.method };
-    let check = fast::PaletteCheck::new(&bitmap, settings);
     let mut png_search = || search.compress_ahead(settings, Lossless::prepare).map_err(|e| e.to_string());
     let lossy_source = || -> Result<_, String> {
         let lossies = Lossies::new(&bitmap.pixels, w, h, settings, alpha_effort, shared).map_err(|e| e.to_string())?;
-        let mut ahead = if early || check.is_some() { Early::prepare(&lossies, reference_quality, check.is_some(), tick) } else { Early::default() };
-        if early && check.is_none() {
-            ahead.predict_next(&lossies);
-        }
+        let ahead = if early { Early::prepare(&lossies, reference_quality, tick) } else { Early::default() };
         Ok((lossies, ahead))
     };
-    let mut known = Vec::new();
-    let (png, (lossies, ahead)) = if let Some(check) = &check {
-        // Decide after the probe and first round. On a fallback, overlap
-        // the next prediction with the palette work, just as in full mode.
-        let (lossies, mut ahead) = lossy_source()?;
-        let skip = matches!(&ahead.probe, Some(Ok(probe)) if check.can_skip(input, probe));
-        if skip {
-            known = ahead.complete_first(&lossies, true);
-        }
-        profile.lossy = tick() - t;
-        let png = if skip {
-            None
-        } else {
-            let t = tick();
-            let result = if early { par::join(png_search, || ahead.predict_next(&lossies)).0 } else { png_search() };
-            profile.png = tick() - t;
-            Some(result?)
-        };
-        (png, (lossies, ahead))
-    } else {
-        let (png, lossies) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_source) } else { (png_search(), lossy_source()) };
-        profile.png = tick() - t;
-        (Some(png?), lossies?)
-    };
-    let Early { probe, probe_ms, rounds } = ahead;
-    let mut palette = if let Some((png, prepared)) = png {
-        let t = tick();
-        let lossless = Lossless::of(&png, prepared)?;
-        profile.lossless = tick() - t;
-        Some((png, lossless))
-    } else {
-        None
-    };
+    let (png, lossies) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_source) } else { (png_search(), lossy_source()) };
+    let (mut png, prepared) = png?;
+    let (lossies, Early { probe, probe_ms, rounds }) = lossies?;
+    profile.png = tick() - t;
+    let t = tick();
+    let mut lossless = Lossless::of(&png, prepared)?;
+    profile.lossless = tick() - t;
 
     let t = tick();
-    let prepared = known.len();
+    let mut known = Vec::new();
     let (mut reference, mut estimate) = (None, FIRST_QUALITY);
-    let mut target = palette.as_ref().map_or(AUTO_CAP, |(png, _)| png.report.target);
+    let mut target = png.report.target;
     let (mut fallback, mut again) = (None, false);
     if let Some(quality) = reference_quality {
         // TinyPNG's file: libwebp's own settings, whatever the search's
@@ -221,12 +189,12 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
         } else {
             lossies.probe(quality)?
         };
-        let size = palette.as_ref().map(|(_, l)| l.file.len());
-        reference = size.map(|bytes| (probe.quality, probe.score, probe.size, bytes));
-        if size.is_none_or(|bytes| probe.size < bytes) {
+        let size = lossless.file.len();
+        reference = Some((probe.quality, probe.score, probe.size, size));
+        if probe.size < size {
             // TinyPNG would ship the lossy file: its quality is the target, for a palette too
             target = probe.score.min(AUTO_CAP);
-            again = size.is_some_and(|bytes| bytes as f64 <= probe.size as f64 * PALETTE_REACH);
+            again = size as f64 <= probe.size as f64 * PALETTE_REACH;
         }
         // the search starts there, from this very file if its settings are the search's, and
         // otherwise keeps it in reserve: the search's settings don't win on every image
@@ -242,19 +210,27 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     let t = tick();
     // where the palette misses the target, no size can rule lossy out; the palette made again for
     // a lower target (alongside) is smaller still, so this one's size bounds the search safely
-    let limit = palette.as_ref().filter(|(_, l)| l.score >= target).map_or(usize::MAX, |(_, l)| l.file.len());
-    let mut png_search = || again.then(|| search.compress(&Settings { target: Some(target), ..settings.clone() }).map_err(|e| e.to_string())).transpose();
+    let limit = if lossless.score >= target { lossless.file.len() } else { usize::MAX };
+    let mut png_search = || {
+        again
+            .then(|| {
+                let options = Settings { target: Some(target), ..settings.clone() };
+                if options.webp.fast { search.compress_ahead(&options, Lossless::prepare) } else { search.compress(&options).map(|png| (png, None)) }
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()
+    };
     let lossy_search = || lossies.search(target, limit, estimate, known, rounds).map_err(|e| e.to_string());
     let (png_again, found) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_search) } else { (png_search(), lossy_search()) };
     drop(search);
     let found = found?;
-    if let Some(png) = png_again? {
-        let lossless = Lossless::of(&png, None)?;
-        palette = Some((png, lossless));
+    if let Some((second, prepared)) = png_again? {
+        png = second;
+        lossless = Lossless::of(&png, prepared)?;
     }
     // the lossless file falls short where the PNG search missed the target (or ran for a higher
     // one); if no lossy file reaches it either, the closest one does better than the palette
-    let lossy = found.best.or(found.closest.filter(|c| palette.as_ref().is_some_and(|(_, l)| l.score < target && c.score > l.score)));
+    let lossy = found.best.or(found.closest.filter(|c| lossless.score < target && c.score > lossless.score));
     // the alpha plane is the same in both, so their VP8 data decides
     let lossy = match (lossy, fallback) {
         (Some(l), Some(f)) if f.vp8_size() < l.vp8_size() || l.score < target => Some(f),
@@ -264,23 +240,21 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     let lossy = lossy.map(|l| lossies.finished(l));
     profile.lossy += tick() - t;
 
-    if let (Some((png, lossless)), Some(level)) = (&mut palette, options.slow_lossless_level) {
+    if let Some(level) = options.slow_lossless_level {
         let t = tick();
         if lossy.as_ref().is_none_or(|l| l.file.len() as f64 > lossless.file.len() as f64 * (1.0 - SLOW_GAIN)) {
-            lossless.try_level(png, w, h, level)?;
+            lossless.try_level(&png, w, h, level)?;
         }
         profile.lossless += tick() - t;
     }
 
     let quality = lossy.as_ref().map(|l| l.quality);
     let lossy_bytes = lossy.as_ref().map(|l| l.file.len());
-    let (png, lossless) = palette.unzip();
-    let lossless_bytes = lossless.as_ref().map(|l| l.file.len());
-    let lossless_level = lossless.as_ref().map(|l| l.level);
-    let (file, mode, score) = match (lossy, lossless) {
-        (Some(l), other) if other.as_ref().is_none_or(|p| l.file.len() < p.file.len() || p.score < target) => (l.file, "lossy", l.score),
-        (_, Some(l)) => (l.file, "lossless", l.score),
-        _ => return Err("no WebP quality to try".into()),
+    let lossless_bytes = Some(lossless.file.len());
+    let lossless_level = Some(lossless.level);
+    let (file, mode, score) = match lossy {
+        Some(l) if l.file.len() < lossless.file.len() || lossless.score < target => (l.file, "lossy", l.score),
+        _ => (lossless.file, "lossless", lossless.score),
     };
     let webp = match icc {
         Some(icc) => with_icc(&file, &icc, w, h),
@@ -291,15 +265,15 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     Ok(CompressedWebp {
         webp,
         target,
-        png,
+        png: Some(png),
         mode,
         quality,
         score,
         lossless_bytes,
         lossless_level,
         lossy_bytes,
-        tries: found.tries + prepared,
-        rounds: found.rounds + usize::from(prepared != 0),
+        tries: found.tries,
+        rounds: found.rounds,
         reference,
         profile,
     })
