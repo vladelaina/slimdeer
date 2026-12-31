@@ -12,7 +12,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const HTML: &str = include_str!("../../../web/folder.html");
+const HTML: &str = include_str!("../../../web/src/folder.html");
 const MAX_BODY: usize = 128 * 1024 * 1024;
 const MEMORY_BUSY: &str = "系统可用内存不足，已暂停这张图片。请等其他任务结束后重试。";
 const COMMIT_HEADROOM_MIB: u64 = 1024;
