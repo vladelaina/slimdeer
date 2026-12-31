@@ -331,7 +331,36 @@ int WebPReportProgress(const WebPPicture* const pic,
 }
 //------------------------------------------------------------------------------
 
+// Only partition zero depends on the loop filter. The first write frees
+// its header but retains the tokens. On failure the caller frees both.
+static int WriteDefaultFilter(VP8Encoder* enc) {
+  int s, ok;
+  const int level = enc->filter_hdr.level;
+  const int percent = enc->percent;
+  int strengths[NUM_MB_SEGMENTS];
+  void* const writer = enc->pic->custom_ptr;
+  enc->pic->custom_ptr = enc->default_writer;
+  enc->filter_hdr.level = enc->default_level;
+  for (s = 0; s < NUM_MB_SEGMENTS; ++s) {
+    strengths[s] = enc->dqm[s].fstrength;
+    enc->dqm[s].fstrength = enc->default_strength[s];
+  }
+  ok = VP8EncWrite(enc, 1);
+  for (s = 0; s < NUM_MB_SEGMENTS; ++s) {
+    enc->dqm[s].fstrength = strengths[s];
+  }
+  enc->filter_hdr.level = level;
+  enc->pic->custom_ptr = writer;
+  enc->percent = percent;
+  return ok;
+}
+
 int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
+  return VP8EncodeWithDefault(config, pic, NULL);
+}
+
+int VP8EncodeWithDefault(const WebPConfig* config, WebPPicture* pic,
+                         WebPMemoryWriter* default_writer) {
   int ok = 0;
   if (pic == NULL) return 0;
 
@@ -380,6 +409,7 @@ int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
     enc = InitVP8Encoder(config, pic);
     if (enc == NULL) return 0;  // pic->error is already set.
     // Note: each of the tasks below account for 20% in the progress report.
+    enc->default_writer = default_writer;
     ok = VP8EncAnalyze(enc);
 
     // Analysis is done, proceed to actual coding.
@@ -391,7 +421,10 @@ int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
     }
     ok = ok && VP8EncFinishAlpha(enc);
 
-    ok = ok && VP8EncWrite(enc);
+    if (default_writer != NULL) {
+      ok = ok && enc->lf_stats != NULL && WriteDefaultFilter(enc);
+    }
+    ok = ok && VP8EncWrite(enc, 0);
     StoreStats(enc);
     if (!ok) {
       VP8EncFreeBitWriters(enc);

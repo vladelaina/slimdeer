@@ -177,27 +177,7 @@ void VP8StoreFilterStats(VP8EncIterator* const it) {
 #endif  // !defined(WEBP_REDUCE_SIZE)
 }
 
-void VP8AdjustFilterStrength(VP8EncIterator* const it) {
-  VP8Encoder* const enc = it->enc;
-#if !defined(WEBP_REDUCE_SIZE)
-  if (it->lf_stats != NULL) {
-    int s;
-    for (s = 0; s < NUM_MB_SEGMENTS; s++) {
-      int i, best_level = 0;
-      // Improvement over filter level 0 should be at least 1e-5 (relatively)
-      double best_v = 1.00001 * (*it->lf_stats)[s][0];
-      for (i = 1; i < MAX_LF_LEVELS; i++) {
-        const double v = (*it->lf_stats)[s][i];
-        if (v > best_v) {
-          best_v = v;
-          best_level = i;
-        }
-      }
-      enc->dqm[s].fstrength = best_level;
-    }
-    return;
-  }
-#endif  // !defined(WEBP_REDUCE_SIZE)
+static void DefaultFilterStrength(VP8Encoder* enc) {
   if (enc->config->filter_strength > 0) {
     int max_level = 0;
     int s;
@@ -216,6 +196,40 @@ void VP8AdjustFilterStrength(VP8EncIterator* const it) {
     }
     enc->filter_hdr.level = max_level;
   }
+}
+
+void VP8AdjustFilterStrength(VP8EncIterator* const it) {
+  VP8Encoder* const enc = it->enc;
+#if !defined(WEBP_REDUCE_SIZE)
+  if (it->lf_stats != NULL) {
+    int s;
+    if (enc->default_writer != NULL) {
+      const int original = enc->filter_hdr.level;
+      DefaultFilterStrength(enc);
+      enc->default_level = enc->filter_hdr.level;
+      enc->filter_hdr.level = original;
+      // Automatic selection overwrites every segment below.
+      for (s = 0; s < NUM_MB_SEGMENTS; ++s) {
+        enc->default_strength[s] = enc->dqm[s].fstrength;
+      }
+    }
+    for (s = 0; s < NUM_MB_SEGMENTS; s++) {
+      int i, best_level = 0;
+      // Improvement over filter level 0 should be at least 1e-5 (relatively)
+      double best_v = 1.00001 * (*it->lf_stats)[s][0];
+      for (i = 1; i < MAX_LF_LEVELS; i++) {
+        const double v = (*it->lf_stats)[s][i];
+        if (v > best_v) {
+          best_v = v;
+          best_level = i;
+        }
+      }
+      enc->dqm[s].fstrength = best_level;
+    }
+    return;
+  }
+#endif  // !defined(WEBP_REDUCE_SIZE)
+  DefaultFilterStrength(enc);
 }
 
 // -----------------------------------------------------------------------------

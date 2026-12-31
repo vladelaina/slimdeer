@@ -1,5 +1,7 @@
 //! Bounded scheduling for independent still images, with input-order results.
-//! One shared pool handles both the files and their internal image operations.
+//! Large still WebP jobs can use separate bounded pools for nested operations.
+#[cfg(all(feature = "parallel", feature = "webp", not(target_arch = "wasm32")))]
+mod pools;
 use crate::{apng, par};
 
 /// The caller can read and release files in groups of this size.
@@ -40,6 +42,11 @@ pub fn map<T: AsRef<[u8]> + Sync, R: Send>(inputs: &[T], process: impl Fn(&[u8])
     for group in inputs.chunks(MAX_FILES) {
         let run = |input: &T| process(input.as_ref());
         if cfg!(feature = "parallel") && group.len() > 1 && group.iter().all(|item| eligible(item.as_ref())) {
+            #[cfg(all(feature = "parallel", feature = "webp", not(target_arch = "wasm32")))]
+            if let Some(batch) = pools::map(group, &process) {
+                results.extend(batch);
+                continue;
+            }
             results.extend(par::map(group, run));
         } else {
             results.extend(group.iter().map(run));

@@ -185,7 +185,7 @@ kernel void horizontal(global const float *img, global const float *ref, global 
     }
 }
 
-kernel void vertical(global const float *tmp, global float *blur, constant float4 *coeff, int w, int h, int planes, int stride) {
+kernel void vertical(global const float *tmp, global float * restrict blur, constant float4 *coeff, int w, int h, int planes, int stride) {
     int id = get_global_id(0);
     if (id >= planes*w) return;
     int start = (id / w) * w * h + id % w;
@@ -202,6 +202,21 @@ kernel void vertical(global const float *tmp, global float *blur, constant float
         older = last;
         last = v;
         if (y >= 0) blur[y*w] = v.x + (v.y + v.z);
+    }
+    // Issue independent loads ahead of the dependent recurrence. Keep the
+    // same order of fmas and handle short columns with the scalar tail.
+    for (; y + 19 < h; y += 16) {
+        float samples[16];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j)
+            samples[j] = tmp[(y+j-6)*stride] + tmp[(y+j+4)*stride];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float3 v = fma(k, (float3)samples[j], fma(d, last, -older));
+            older = last;
+            last = v;
+            blur[(y+j)*w] = v.x + (v.y + v.z);
+        }
     }
     for (; y + 4 < h; ++y) {
         float s = tmp[(y-6)*stride] + tmp[(y+4)*stride];

@@ -11,9 +11,12 @@ same bytes for the same input, as slimdeer's PNG output does.
   tarball's SHA-256 is 93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136):
   `src/dec`, `src/dsp`, `src/enc`, `src/utils`, the public headers slimdeer's code includes from
   `src/webp`, `sharpyuv`, and AUTHORS, COPYING and PATENTS. The x86 sources cover SSE2 and SSE4.1
-  for lossy encoding, reconstruction, upsampling and color conversion. Other SIMD backends,
+  for lossy encoding, reconstruction, upsampling, color conversion and lossless decoding. Other SIMD backends,
   mux, demux, tools and build files are omitted. The local `src/webp/config.h` documents the
   per-file build configuration.
+- For opaque paired encodes, `src/enc/filter_enc.c` retains the default filter
+  strengths before automatic selection. `webp_enc.c` and `syntax_enc.c` write
+  the two headers separately and reuse the completed token partitions.
 - In `src/enc/quant_enc.c`, the intra 4×4 search skips modes when the header
   cost alone or the header cost plus reconstruction error already matches
   or exceeds the best score. Equal scores keep the earlier mode.
@@ -41,7 +44,7 @@ The C library functions libwebp calls (below) are `vendor/clib`'s, which `vendor
 The same way on every target, for the same output everywhere:
 
 1. **Runtime dispatch on x86-64.** The selected lossy DSP files and SharpYUV use libwebp's
-   `VP8GetCPUInfo` checks. The SSE4.1 kernels are compiled separately. Lossless and alpha
+   `VP8GetCPUInfo` checks. The SSE4.1 kernels are compiled separately. Lossless encoding and alpha
    functions retain their C paths. The filter has its own AVX2 check. Threading stays disabled.
 2. **No fused multiply-add.** `-ffp-contract=off`: clang fuses `a * b + c` on targets with FMA, such
    as arm64, and a fused result can differ in the last bit.

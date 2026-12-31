@@ -38,21 +38,21 @@ fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy, palette: bool) 
     let zero = vec![0; width];
     let mut out = vec![0u8; stride * rows.len()];
     let fill = |offset: usize, block: &mut [u8]| {
-        let mut scratch = Vec::with_capacity(width);
+        let mut scratch = Vec::new();
         for (j, dst) in block.chunks_exact_mut(stride).enumerate() {
             let y = offset / stride + j;
             let prev = if y == 0 { &zero } else { &rows[y - 1] };
             match strategy {
                 Strategy::Fixed(kind) => {
-                    apply(kind, &rows[y], prev, bpp, palette, &mut scratch);
                     dst[0] = kind;
-                    dst[1..].copy_from_slice(&scratch);
+                    apply(kind, &rows[y], prev, bpp, palette, &mut dst[1..]);
                 }
                 Strategy::Adaptive => {
+                    scratch.resize(width, 0);
                     let mut best = u64::MAX;
                     for kind in 0..5 {
                         apply(kind, &rows[y], prev, bpp, palette, &mut scratch);
-                        let cost = scratch.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum::<u64>();
+                        let cost = cost(&scratch);
                         if cost < best {
                             best = cost;
                             dst[0] = kind;
@@ -65,27 +65,64 @@ fn filter_rows(rows: &[Vec<u8>], bpp: usize, strategy: Strategy, palette: bool) 
     };
     // The previous row is always the original, even at a block boundary.
     if palette && matches!(strategy, Strategy::Adaptive) && rows.len() >= 32 && (8192..=crate::par::WORKING_PIXELS).contains(&(rows.len() * width)) {
-        crate::par::fill(&mut out, 32 * stride, fill);
+        crate::par::fill(&mut out, 8 * stride, fill);
     } else {
         fill(0, &mut out);
     }
     out
 }
 
-fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, palette: bool, out: &mut Vec<u8>) {
-    out.clear();
+fn scalar_cost(row: &[u8]) -> u64 {
+    row.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum()
+}
+
+fn cost(row: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if row.len() >= 32 && is_x86_feature_detected!("avx2") {
+        // SAFETY: checked above, including for CPUs without AVX2.
+        return unsafe { avx2_cost(row) };
+    }
+    scalar_cost(row)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_cost(row: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let mut sum = zero;
+    let (blocks, tail) = row.as_chunks::<32>();
+    for block in blocks {
+        // SAFETY: a complete block holds 32 bytes. SAD treats abs(-128) as unsigned 128.
+        let bytes = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+        sum = _mm256_add_epi64(sum, _mm256_sad_epu8(_mm256_abs_epi8(bytes), zero));
+    }
+    let mut lanes = [0u64; 4];
+    // SAFETY: four u64 lanes hold the full vector.
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), sum) };
+    lanes.iter().sum::<u64>() + scalar_cost(tail)
+}
+
+fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, palette: bool, out: &mut [u8]) {
     match kind {
-        0 => return out.extend_from_slice(row),
+        0 => return out.copy_from_slice(row),
         1 => {
-            out.extend_from_slice(&row[..bpp.min(row.len())]);
-            out.extend(row.iter().skip(bpp).zip(row).map(|(a, b)| a.wrapping_sub(*b)));
+            let prefix = bpp.min(row.len());
+            out[..prefix].copy_from_slice(&row[..prefix]);
+            for ((dst, a), b) in out[prefix..].iter_mut().zip(&row[prefix..]).zip(row) {
+                *dst = a.wrapping_sub(*b);
+            }
             return;
         }
-        2 => return out.extend(row.iter().zip(prev).map(|(a, b)| a.wrapping_sub(*b))),
+        2 => {
+            for ((dst, a), b) in out.iter_mut().zip(row).zip(prev) {
+                *dst = a.wrapping_sub(*b);
+            }
+            return;
+        }
         _ => {}
     }
     if palette && bpp == 1 && !row.is_empty() {
-        out.resize(row.len(), 0);
         out[0] = row[0].wrapping_sub(if kind == 3 { prev[0] / 2 } else { prev[0] });
         if kind == 3 {
             for i in 1..row.len() {
@@ -107,7 +144,7 @@ fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, palette: bool, out: &mut
         let (a, b) = (if i >= bpp { row[i - bpp] } else { 0 }, prev[i]);
         let c = if i >= bpp { prev[i - bpp] } else { 0 };
         let predicted = if kind == 3 { ((a as u16 + b as u16) / 2) as u8 } else { paeth(a, b, c) };
-        out.push(row[i].wrapping_sub(predicted));
+        out[i] = row[i].wrapping_sub(predicted);
     }
 }
 
@@ -126,6 +163,14 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signed_cost_includes_minimum_and_partial_vectors() {
+        let bytes: Vec<u8> = (0..511).map(|i| i as u8).collect();
+        for n in 0..=bytes.len() {
+            assert_eq!(cost(&bytes[..n]), scalar_cost(&bytes[..n]));
+        }
+    }
+
     #[test]
     fn palette_filters_match_generic_filters_at_block_edges() {
         // Include the first pixel, first row, partial block and Paeth ties.

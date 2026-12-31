@@ -322,7 +322,7 @@ void VP8EncFreeBitWriters(VP8Encoder* const enc) {
   }
 }
 
-int VP8EncWrite(VP8Encoder* const enc) {
+int VP8EncWrite(VP8Encoder* const enc, int keep_tokens) {
   WebPPicture* const pic = enc->pic;
   VP8BitWriter* const bw = &enc->bw;
   const int task_percent = 19;
@@ -377,7 +377,7 @@ int VP8EncWrite(VP8Encoder* const enc) {
     const uint8_t* const buf = VP8BitWriterBuf(enc->parts + p);
     const size_t size = VP8BitWriterSize(enc->parts + p);
     if (size) ok = ok && pic->writer(buf, size, pic);
-    VP8BitWriterWipeOut(enc->parts + p);    // will free the internal buffer.
+    if (!keep_tokens) VP8BitWriterWipeOut(enc->parts + p);
     ok = ok && WebPReportProgress(pic, enc->percent + percent_per_part,
                                   &enc->percent);
   }

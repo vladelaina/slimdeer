@@ -130,15 +130,15 @@ WebP compression always uses the optimized search. PNG and still WebP inputs ret
 
 For images up to one megapixel at the default preview setting, the encoder can reuse source scoring data and palettes if the automatic target changes. The original and the preview have separate caches. Each pass ranks and verifies its own candidates. The encoder can also prepare lossless WebP while optimizing the palette PNG, reusing the result only when its decoded pixels match the final PNG. These optimizations can increase peak memory use.
 
-With the default build, consecutive still PNGs, JPEGs and still WebPs can share the thread pool in groups of up to three. Each input must be at most one megapixel and 12 MiB. This can raise peak memory use. Writes and reports stay in input order. Each file's time includes waiting for the group. For throughput, divide elapsed time for the command by the number of images.
+With the default build, consecutive still PNGs, JPEGs and still WebPs can run in groups of up to three. Each input must be at most one megapixel and 12 MiB. Groups of still WebPs above the preview size can split the Rayon worker budget across per-file pools. If there are too few workers or a pool cannot start, the group uses the shared pool. Parallel processing can raise peak memory use. Writes and reports stay in input order. Each file's time includes waiting for the group. For throughput, divide elapsed time for the command by the number of images.
 
 From source: `cargo build --release`, and the binary is `target/release/slimdeer`.
 
 ### GPU processing
 
-Native builds default to `--device cpu`. Use `--device gpu` to run SSIMULACRA2 scoring and large opaque k-means assignments on an OpenCL GPU. Encoding, decoding, dithering and the rest of the search use the CPU. The feature also works with `--score`. Library users can set `Settings::device` to `slimdeer::Device::Gpu`.
+Native builds default to `--device cpu`. Use `--device gpu` to run SSIMULACRA2 scoring and large opaque k-means assignments on an OpenCL GPU. For large opaque histograms, the GPU can also precompute nearest colors when dithering is set to zero. Ties and pixels affected by error diffusion still use the CPU, as do encoding, decoding and dithering. The feature also works with `--score`. Library users can set `Settings::device` to `slimdeer::Device::Gpu`.
 
-The default native build includes the `gpu` feature and loads OpenCL only on request. The driver must support OpenCL 1.2, double precision and correctly rounded single-precision division. Dedicated GPUs take priority. If initialization fails, the command reports the error. The browser stays on the CPU.
+The default native build includes the `gpu` feature and loads OpenCL only on request. The driver must support OpenCL 1.2, double precision and correctly rounded single-precision division. Dedicated GPUs take priority. On dedicated GPUs with at least 4 GiB of memory, parallel builds can use up to three queues each for scoring and color assignment. This uses extra device memory. If additional queues cannot start, the remaining queues handle the work. If initialization fails, the command reports the error. The browser stays on the CPU.
 
 Use `-v` to see the selected GPU and its initialization time. File timings include reads and writes and exclude the one-time OpenCL initialization, which can outweigh the savings on a single image. Pass multiple files in one invocation to share that cost. GPU reductions can differ slightly in the last digits of a score, which can affect close decisions. Run `cargo test --release --test gpu -- --ignored` on a supported machine to compare both modes.
 

@@ -413,6 +413,9 @@ struct VP8Encoder {
   uint8_t*   y_top;     // top luma samples.
   uint8_t*   uv_top;    // top u/v samples.
                         // U and V are packed into 16 bytes (8 U + 8 V)
+  WebPMemoryWriter* default_writer;  // optional second output, owned by caller
+  int default_level;
+  int default_strength[NUM_MB_SEGMENTS];
   LFStats*   lf_stats;  // autofilter stats (if NULL, autofilter is off)
   DError*    top_derr;  // diffusion error (NULL if disabled)
 };
@@ -435,7 +438,9 @@ void VP8CodeIntraModes(VP8Encoder* const enc);
 // Generates the final bitstream by coding the partition0 and headers,
 // and appending an assembly of all the pre-coded token partitions.
 // Return true if everything is ok.
-int VP8EncWrite(VP8Encoder* const enc);
+int VP8EncWrite(VP8Encoder* const enc, int keep_tokens);
+int VP8EncodeWithDefault(const WebPConfig* config, WebPPicture* pic,
+                         WebPMemoryWriter* default_writer);
 // Release memory allocated for bit-writing in VP8EncLoop & seq.
 void VP8EncFreeBitWriters(VP8Encoder* const enc);
 

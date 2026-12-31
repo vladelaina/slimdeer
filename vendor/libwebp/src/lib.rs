@@ -100,6 +100,7 @@ fn or_default<T: Into<c_int>>(value: Option<T>) -> c_int {
 
 extern "C" {
     fn slimdeer_webp_source_new(rgba: *const u8, width: c_int, height: c_int, sharp_yuv: c_int, error: *mut c_int) -> *mut c_void;
+    fn slimdeer_webp_filter_pair(source: *const c_void, options: *const Options, files: *mut *mut u8, sizes: *mut usize) -> c_int;
     fn slimdeer_webp_source_encode(source: *const c_void, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
     fn slimdeer_webp_source_free(source: *mut c_void);
     fn slimdeer_webp_encode(rgba: *const u8, width: c_int, height: c_int, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
@@ -146,6 +147,27 @@ impl Source {
             return Err(Error(encode_error(error)));
         }
         Ok(Source { picture, sharp_yuv })
+    }
+
+    /// Automatic and default filtering for the same opaque YUV source.
+    /// If unavailable the caller can encode the two candidates independently.
+    pub fn filter_pair(&self, settings: &Lossy) -> Option<(Vec<u8>, Vec<u8>)> {
+        let auto = Tuning { autofilter: Some(true), ..Default::default() };
+        if settings.sharp_yuv != self.sharp_yuv || settings.tuning != auto || settings.method != 6 {
+            return None;
+        }
+        let mut files = [std::ptr::null_mut(); 2];
+        let mut sizes = [0; 2];
+        // SAFETY: C copies the live source and returns two owned allocations
+        // only on success. Both are consumed before propagating any error.
+        unsafe {
+            if slimdeer_webp_filter_pair(self.picture, &lossy_options(settings), files.as_mut_ptr(), sizes.as_mut_ptr()) == 0 {
+                return None;
+            }
+            let a = take(files[0], sizes[0], 0);
+            let b = take(files[1], sizes[1], 0);
+            Some((a.ok()?, b.ok()?))
+        }
     }
 
     /// The image as lossy WebP (`settings.sharp_yuv` must be the source's; preprocessing stays off).
@@ -378,6 +400,27 @@ mod tests {
                 };
                 assert_eq!(source.encode(&settings).unwrap(), encode_lossy(&rgba, 61, 37, &settings).unwrap());
             }
+        }
+    }
+
+    #[test]
+    fn shared_tokens_match_separate_encodes() {
+        for (w, h) in [(1, 1), (19, 31), (129, 95)] {
+            let source = Source::new(&gradient(w, h, false), w, h, true).unwrap();
+            let settings = Lossy {
+                quality: 70.,
+                method: 6,
+                sharp_yuv: true,
+                alpha_quality: 100,
+                alpha_filtering: 1,
+                alpha_compression: true,
+                tuning: Tuning { autofilter: Some(true), ..Default::default() },
+            };
+            let (auto, default) = source.filter_pair(&settings).unwrap();
+            assert_eq!(auto, source.encode(&settings).unwrap());
+            assert_eq!(default, source.encode(&Lossy { tuning: Default::default(), ..settings }).unwrap());
+            let transparent = Source::new(&gradient(w, h, true), w, h, true).unwrap();
+            assert!(transparent.filter_pair(&settings).is_none());
         }
     }
 

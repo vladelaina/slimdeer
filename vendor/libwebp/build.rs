@@ -28,8 +28,8 @@ fn main() {
     if x86 {
         build.define("SLIMDEER_FILTER_AVX2", None);
     }
-    // Enable upstream CPU dispatch only in the lossy DSP units below.
-    // Keep lossless, alpha and the other shared filters on their C paths.
+    // Enable upstream CPU dispatch for lossy DSP and lossless decoding.
+    // Keep lossless encoding, alpha and the other shared filters on their C paths.
     let mut dsp = Vec::new();
     let mut sse41 = Vec::new();
     let mut sources = vec![root.join("glue/slimdeer_webp.c")];
@@ -46,7 +46,10 @@ fn main() {
                 }
             } else if name.ends_with("_sse41") {
                 sse41.push(path);
-            } else if name.ends_with("_sse2") || (dir == "src/dsp" && matches!(name, "enc" | "dec" | "cost" | "yuv" | "upsampling")) || name == "sharpyuv_dsp" {
+            } else if name.ends_with("_sse2")
+                || (dir == "src/dsp" && matches!(name, "enc" | "dec" | "cost" | "yuv" | "upsampling" | "lossless"))
+                || name == "sharpyuv_dsp"
+            {
                 dsp.push(path);
             } else {
                 sources.push(path);

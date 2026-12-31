@@ -5,6 +5,7 @@
 
 #include "src/webp/decode.h"
 #include "src/webp/encode.h"
+#include "src/enc/vp8i_enc.h"
 
 // Mirrored by `Options` in src/lib.rs.
 typedef struct {
@@ -147,6 +148,35 @@ size_t slimdeer_webp_source_encode(const WebPPicture* source,
     return 0;
   }
   return Encode(&config, &picture, &writer, out, error);
+}
+
+// Return both files or neither. Each invocation owns its picture and writers.
+int slimdeer_webp_filter_pair(const WebPPicture* source,
+                              const SlimdeerWebpOptions* options,
+                              uint8_t** files, size_t* sizes) {
+  WebPConfig config;
+  WebPPicture picture;
+  WebPMemoryWriter writers[2];
+  int i, ok;
+  if (!Configure(&config, options) || !config.autofilter ||
+      config.filter_strength <= 0 || config.lossless ||
+      WebPPictureHasTransparency(source) ||
+      !WebPPictureCopy(source, &picture)) return 0;
+
+  for (i = 0; i < 2; ++i) WebPMemoryWriterInit(&writers[i]);
+  picture.writer = WebPMemoryWrite;
+  picture.custom_ptr = &writers[0];
+  ok = VP8EncodeWithDefault(&config, &picture, &writers[1]);
+  WebPPictureFree(&picture);
+  if (!ok || !writers[0].size || !writers[1].size) {
+    for (i = 0; i < 2; ++i) WebPMemoryWriterClear(&writers[i]);
+    return 0;
+  }
+  for (i = 0; i < 2; ++i) {
+    files[i] = writers[i].mem;
+    sizes[i] = writers[i].size;
+  }
+  return 1;
 }
 
 void slimdeer_webp_source_free(WebPPicture* source) {

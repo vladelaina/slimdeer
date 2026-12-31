@@ -11,7 +11,6 @@ pub(crate) struct Prepared {
     pub maps: remap::Prepared,
     pub entries: Vec<Entry>,
     pub samples: Vec<Color>,
-    ids: Vec<u32>,
     cuts: Cuts,
     orders: super::median::Orders,
     plain: Option<Checkpoint>,
@@ -30,12 +29,12 @@ impl Prepared {
 
     // Merged entries depend on the weights, so they cannot use a pixel-to-entry index.
     pub(super) fn has_ids(&self) -> bool {
-        !self.ids.is_empty()
+        !self.maps.histogram_ids.is_empty()
     }
 
     pub fn new(pixels: &[RGBA], w: usize, h: usize, use_wu: bool, device: Device) -> Result<Self, Error> {
         debug_assert!(pixels.len() <= Self::MAX_PIXELS && pixels.iter().all(|p| p.a == 255));
-        let (maps, mut counts) = par::join(|| remap::Prepared::new(pixels, w, h), || histogram(pixels, None));
+        let (mut maps, mut counts) = par::join(|| remap::Prepared::new(pixels, w, h), || histogram(pixels, None));
         let (entries, ids) = if counts.len() <= MAX_ENTRIES {
             sort_counts(&mut counts);
             let ids = pixel_ids(pixels, &counts);
@@ -43,6 +42,12 @@ impl Prepared {
         } else {
             (entries(counts), Vec::new())
         };
+        maps.histogram_ids = ids;
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        if device == Device::Gpu && !maps.histogram_ids.is_empty() && entries.len() >= 16_384 {
+            // Optional acceleration. Keep using CPU search on allocation failure.
+            maps.lookup = crate::gpu::Assignments::new(&entries).ok().map(std::sync::Mutex::new);
+        }
         let samples = if use_wu {
             let indices: Vec<_> = online::sample_indices(pixels.len()).collect();
             let mut colors = vec![[0.; super::DIM]; indices.len()];
@@ -64,7 +69,7 @@ impl Prepared {
         } else {
             None
         };
-        Ok(Self { maps, entries, samples, ids, cuts, plain, orders: Default::default() })
+        Ok(Self { maps, entries, samples, cuts, plain, orders: Default::default() })
     }
 
     pub(super) fn centers(&self, weights: Option<&[u8]>, colors: usize, rounds: usize, device: Device) -> Result<Vec<Color>, Error> {
@@ -101,9 +106,9 @@ impl Prepared {
     // pixel runs first, which matters when the weighted total exceeds 2^24.
     fn weighted_entries(&self, weights: &[u8]) -> Vec<Entry> {
         let mut totals = vec![0f32; self.entries.len()];
-        let mut last = self.ids[0];
+        let mut last = self.maps.histogram_ids[0];
         let mut run = 0f32;
-        for (&id, &weight) in self.ids.iter().zip(weights) {
+        for (&id, &weight) in self.maps.histogram_ids.iter().zip(weights) {
             if id != last {
                 totals[last as usize] += run;
                 last = id;

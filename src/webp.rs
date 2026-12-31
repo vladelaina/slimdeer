@@ -418,24 +418,25 @@ impl Lossies {
         }
     }
 
+    fn evaluate(&self, quality: u32, file: Vec<u8>, tuning: libwebp::Tuning) -> Result<Lossy, Error> {
+        let score = self.scorer.score(libwebp::decode(&file)?.rgba.as_rgba())?;
+        let size = file.len() - if self.raw_alpha { chunk_size(&file, b"ALPH") } else { 0 } + self.alpha.as_ref().map_or(0, Vec::len);
+        Ok(Lossy { quality, file, score, raw_alpha: self.raw_alpha, size, tuning })
+    }
+
     /// Small candidates can be decoded and scored as soon as each finishes.
     /// For larger images keep only one scoring workspace live at a time.
     fn tries(&self, qualities: &[u32], tuning: libwebp::Tuning) -> Result<Vec<Lossy>, Error> {
         let encode = |&q: &u32| self.source.encode(&self.settings(q, tuning, !self.raw_alpha));
-        let evaluate = |quality, file: Vec<u8>| -> Result<Lossy, Error> {
-            let score = self.scorer.score(libwebp::decode(&file)?.rgba.as_rgba())?;
-            let size = file.len() - if self.raw_alpha { chunk_size(&file, b"ALPH") } else { 0 } + self.alpha.as_ref().map_or(0, Vec::len);
-            Ok(Lossy { quality, file, score, raw_alpha: self.raw_alpha, size, tuning })
-        };
         if cfg!(feature = "parallel") && qualities.len() > 1 && self.scorer.scored_pixels() <= par::WORKING_PIXELS {
             let candidates = par::map(qualities, |q| -> Result<_, String> {
                 let file = encode(q).map_err(|e| e.to_string())?;
-                evaluate(*q, file).map_err(|e| e.to_string())
+                self.evaluate(*q, file, tuning).map_err(|e| e.to_string())
             });
             return Ok(candidates.into_iter().collect::<Result<_, _>>()?);
         }
         let files = par::map(qualities, encode);
-        qualities.iter().zip(files).map(|(&q, file)| evaluate(q, file?)).collect()
+        qualities.iter().zip(files).map(|(&q, file)| self.evaluate(q, file?, tuning)).collect()
     }
 
     /// A search candidate as it ships: its alpha plane, if any, compressed (`alpha` in place of the

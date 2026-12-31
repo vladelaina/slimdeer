@@ -29,6 +29,34 @@ pub(super) struct Early {
     pub rounds: Rounds,
 }
 
+// The reference and the first round sometimes differ only in loop
+// filtering. Score both files and preserve the original quality order.
+fn paired_round(lossies: &Lossies, q: u8, tick: &(impl Fn() -> f64 + Sync)) -> Option<(Lossy, f64, Round)> {
+    if q != 70 || lossies.raw_alpha || !lossies.options.autofilter || lossies.options.method != 6 || lossies.scorer.scored_pixels() > par::WORKING_PIXELS {
+        return None;
+    }
+    let q = u32::from(q);
+    let mut qualities = quality::initial(q as f64);
+    let index = qualities.iter().position(|&v| v == q)?;
+    qualities.remove(index);
+    let settings = tuning(&lossies.options);
+    let pair = || {
+        let start = tick();
+        let (auto, default) = lossies.source.filter_pair(&lossies.settings(q, settings, true))?;
+        let probe = lossies.evaluate(q, default, libwebp::Tuning::default()).ok()?;
+        let elapsed = tick() - start;
+        Some((probe, elapsed, lossies.evaluate(q, auto, settings).ok()?))
+    };
+    let (paired, rest) = par::join(pair, || lossies.tries(&qualities, settings).map_err(|e| e.to_string()));
+    let (probe, elapsed, auto) = paired?;
+    qualities.insert(index, q);
+    let result = rest.map(|mut files| {
+        files.insert(index, auto);
+        files
+    });
+    Some((probe, elapsed, Round { qualities, result }))
+}
+
 impl Early {
     pub fn prepare(lossies: &Lossies, reference: Option<u8>, tick: impl Fn() -> f64 + Sync) -> Self {
         let probe = || {
@@ -47,7 +75,10 @@ impl Early {
             let result = lossies.tries(&qualities, settings).map_err(|e| e.to_string());
             Some(Round { qualities, result })
         };
-        let ((probe, probe_ms), first) = par::join(probe, first);
+        let ((probe, probe_ms), first) = match reference.and_then(|q| paired_round(lossies, q, &tick)) {
+            Some((file, ms, round)) => ((Some(Ok(file)), ms), Some(round)),
+            None => par::join(probe, first),
+        };
         let mut rounds = Rounds(first.into_iter().collect());
         // If the reference beats the palette, its score sets the target.
         // Predict one additional round without retaining copies of the files.

@@ -1,9 +1,9 @@
 //! Native OpenCL SSIMULACRA2. Keep each reference pyramid on the device,
-//! share one in-order queue and reuse scratch space across Rayon jobs.
+//! bind each pyramid on one in-order queue and reuse its scratch space.
 //! No Rayon work is scheduled while the queue lock is held.
 use std::{
     ptr,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 use fast_ssim2::pipeline::{
@@ -15,10 +15,8 @@ use fast_ssim2::pipeline::{
 use opencl3::{
     command_queue::CommandQueue,
     context::Context,
-    device::{Device, CL_DEVICE_TYPE_GPU, CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT},
     kernel::Kernel,
     memory::{Buffer, ClMem, CL_MEM_READ_WRITE},
-    platform::get_platforms,
     program::Program,
     types::{CL_BLOCKING, CL_NON_BLOCKING},
 };
@@ -28,39 +26,17 @@ use crate::codec::Error;
 const BLOCK: usize = 128;
 const TILE: usize = 16;
 
-struct Runtime {
-    name: String,
-    queue: Mutex<Engine>,
-}
-
-fn runtime() -> Result<&'static Runtime, Error> {
-    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    RUNTIME.get_or_init(|| Runtime::new().map_err(|e| format!("OpenCL GPU initialization failed: {e}"))).as_ref().map_err(|e| e.clone().into())
-}
+mod runtime;
+use runtime::runtime;
 
 pub(super) fn name() -> Result<&'static str, Error> {
     Ok(&runtime()?.name)
 }
 
-impl Runtime {
-    fn new() -> Result<Self, Error> {
-        let device = get_platforms()?
-            .iter()
-            .flat_map(|p| p.get_devices(CL_DEVICE_TYPE_GPU).unwrap_or_default())
-            .map(Device::new)
-            .filter(|d| {
-                d.double_fp_config().unwrap_or(0) != 0
-                    && d.max_work_group_size().unwrap_or(0) >= BLOCK
-                    && d.single_fp_config().unwrap_or(0) & CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT != 0
-            })
-            .max_by_key(|d| (!d.host_unified_memory().unwrap_or(true), d.max_compute_units().unwrap_or(0)))
-            .ok_or("no OpenCL GPU with double precision and correctly rounded float division")?;
-        Ok(Self { name: device.name()?, queue: Mutex::new(Engine::new(device)?) })
-    }
-}
-
 struct Engine {
-    context: Context,
+    context: Arc<Context>,
+    readback: Vec<f64>,
+    indices: Vec<u8>,
     queue: CommandQueue,
     convert: Kernel,
     tiled: bool,
@@ -138,6 +114,7 @@ struct Level {
 }
 
 pub(super) struct Reference {
+    lane: &'static Mutex<Engine>,
     width: usize,
     height: usize,
     stacks: Vec<Vec<Level>>,
@@ -148,7 +125,8 @@ impl Reference {
         let (w, h) = (width.max(8), height.max(8));
         // All kernel indices, including the nine contiguous blur planes, fit i32.
         let n = w.checked_mul(h).filter(|&n| n <= (i32::MAX as usize) / 9).ok_or("image too large for GPU scoring")?;
-        let mut engine = runtime()?.queue.lock().map_err(|_| "GPU queue unavailable")?;
+        let lane = runtime()?.score(n);
+        let mut engine = lane.lock().map_err(|_| "GPU queue unavailable")?;
         let mut stacks = Vec::new();
         engine.upload(n, bytes, None)?;
         for bg in 0..if opaque { 1 } else { 2 } {
@@ -166,14 +144,14 @@ impl Reference {
             engine.pyramid(&levels, width, height, bg, true, false)?;
             stacks.push(levels);
         }
-        Ok(Self { width, height, stacks })
+        Ok(Self { lane, width, height, stacks })
     }
 
     pub(super) fn compare(&self, bytes: &[u8], opaque: bool, palette: Option<&[u8]>) -> Result<f64, Error> {
         if bytes.len() != self.width * self.height * if palette.is_some() { 1 } else { 4 } {
             return Err("images differ in size".into());
         }
-        let mut engine = runtime()?.queue.lock().map_err(|_| "GPU queue unavailable")?;
+        let mut engine = self.lane.lock().map_err(|_| "GPU queue unavailable")?;
         let n = self.width.max(8) * self.height.max(8);
         engine.upload(n, bytes, palette)?;
         let mut worst = f64::INFINITY;
@@ -196,11 +174,9 @@ impl Drop for Reference {
     fn drop(&mut self) {
         let n = self.width.max(8) * self.height.max(8);
         if n > crate::par::WORKING_PIXELS {
-            if let Ok(rt) = runtime() {
-                if let Ok(mut engine) = rt.queue.lock() {
-                    if engine.scratch.as_ref().is_some_and(|s| s.capacity == n) {
-                        engine.scratch = None;
-                    }
+            if let Ok(mut engine) = self.lane.lock() {
+                if engine.scratch.as_ref().is_some_and(|s| s.capacity == n) {
+                    engine.scratch = None;
                 }
             }
         }
@@ -226,27 +202,9 @@ macro_rules! dispatch {
 }
 
 impl Engine {
-    fn new(device: Device) -> Result<Self, Error> {
-        let context = Context::from_device(&device)?;
+    fn new(context: Arc<Context>, program: &Program, tiled: bool) -> Result<Self, Error> {
         let queue = CommandQueue::create_default(&context, 0)?;
-        let options = format!("-cl-std=CL1.2 -cl-fp32-correctly-rounded-divide-sqrt -DBLOCK={BLOCK}");
-        // Compile only one program on the normal path. Some drivers limit
-        // the kernel's work group size more strictly than the device limit.
-        let build = |opts: &str| -> Result<_, Error> {
-            let program = Program::create_and_build_from_source(&context, include_str!("gpu/ssim.cl"), opts)?;
-            let convert = Kernel::create(&program, "convert_level")?;
-            Ok((program, convert))
-        };
-        let tiled = device.max_work_group_size().unwrap_or(0) >= TILE * TILE
-            && device.max_work_item_sizes().unwrap_or_default().first().copied().unwrap_or(0) >= TILE * TILE;
-        let (program, convert, tiled) = match tiled.then(|| build(&format!("{options} -DTILE={TILE}"))) {
-            Some(Ok((program, kernel))) if kernel.get_work_group_size(device.id()).unwrap_or(0) >= TILE * TILE => (program, kernel, true),
-            _ => {
-                let (program, kernel) = build(&options)?;
-                (program, kernel, false)
-            }
-        };
-
+        let convert = Kernel::create(program, "convert_level")?;
         // Reuse the CPU's exact sRGB conversion for every (alpha, value)
         // pair, including the captured 8-bit lookup for opaque pixels.
         let encoded = EncodedSrgb {
@@ -271,12 +229,14 @@ impl Engine {
             lut,
             coefficients,
             scratch: None,
+            readback: Vec::new(),
+            indices: Vec::new(),
             convert,
             tiled,
-            horizontal: Kernel::create(&program, "horizontal")?,
-            vertical: Kernel::create(&program, "vertical")?,
-            maps: Kernel::create(&program, "maps")?,
-            assign: Kernel::create(&program, "assign_colors")?,
+            horizontal: Kernel::create(program, "horizontal")?,
+            vertical: Kernel::create(program, "vertical")?,
+            maps: Kernel::create(program, "maps")?,
+            assign: Kernel::create(program, "assign_colors")?,
         })
     }
 
@@ -286,12 +246,22 @@ impl Engine {
             self.scratch = Some(Scratch::new(&self.context, n)?);
         }
         let scratch = self.scratch.as_mut().unwrap();
-        // SAFETY: one RGBA or index per unpadded pixel, at most 256 RGBA
-        // entries. Both writes complete before returning the borrowed slices.
+        // Keep the borrowed palette upload blocking. On an in-order queue
+        // its completion also releases the owned index staging buffer.
         unsafe {
-            self.queue.enqueue_write_buffer(&mut scratch.pixels, CL_BLOCKING, 0, bytes, &[])?;
-            if let Some(colors) = palette {
+            if let Some(colors) = palette.filter(|_| n <= crate::par::WORKING_PIXELS) {
+                self.indices.clear();
+                self.indices.extend_from_slice(bytes);
+                let event = self.queue.enqueue_write_buffer(&mut scratch.pixels, CL_NON_BLOCKING, 0, &self.indices, &[])?;
+                let mut upload = Upload { data: std::mem::take(&mut self.indices), pending: Some(event) };
                 self.queue.enqueue_write_buffer(&mut scratch.palette, CL_BLOCKING, 0, colors, &[])?;
+                upload.pending = None;
+                self.indices = std::mem::take(&mut upload.data);
+            } else {
+                self.queue.enqueue_write_buffer(&mut scratch.pixels, CL_BLOCKING, 0, bytes, &[])?;
+                if let Some(colors) = palette {
+                    self.queue.enqueue_write_buffer(&mut scratch.palette, CL_BLOCKING, 0, colors, &[])?;
+                }
             }
         }
         Ok(())
@@ -378,13 +348,14 @@ impl Engine {
         Ok(())
     }
 
-    fn read_score(&self, levels: &[Level]) -> Result<f64, Error> {
+    fn read_score(&mut self, levels: &[Level]) -> Result<f64, Error> {
         let count = levels.iter().map(|l| groups(l.w * l.h) * 3).sum::<usize>();
-        let mut data = vec![0.0; count * 6];
+        let data = &mut self.readback;
+        data.resize(count * 6, 0.);
         // SAFETY: at most six levels of three channels. Blocking read waits
         // for all kernels and completes before the host data is used.
         unsafe {
-            self.queue.enqueue_read_buffer(&self.scratch.as_ref().unwrap().sums, CL_BLOCKING, 0, &mut data, &[])?;
+            self.queue.enqueue_read_buffer(&self.scratch.as_ref().unwrap().sums, CL_BLOCKING, 0, data, &[])?;
         }
         if !data.iter().all(|x| x.is_finite()) {
             return Err("non-finite GPU comparison".into());
@@ -412,21 +383,12 @@ impl Engine {
     }
 }
 
-/// Keep the histogram resident for all iterations. Only the new centers
-/// and one index per entry cross the bus each round.
-pub(super) struct Assignments {
-    entries: Buffer<f32>,
-    centers: Buffer<f32>,
-    picks: Buffer<u8>,
-    count: usize,
-}
-
-struct CenterUpload {
-    data: Vec<[f32; 4]>,
+struct Upload<T> {
+    data: Vec<T>,
     pending: Option<opencl3::event::Event>,
 }
 
-impl Drop for CenterUpload {
+impl<T> Drop for Upload<T> {
     fn drop(&mut self) {
         if let Some(event) = &self.pending {
             if event.wait().is_err() {
@@ -437,46 +399,5 @@ impl Drop for CenterUpload {
     }
 }
 
-fn opaque_color(c: &crate::color::Color) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.]
-}
-
-impl Assignments {
-    pub(super) fn new(colors: &[(crate::color::Color, f32)]) -> Result<Self, Error> {
-        let data: Vec<_> = colors.iter().map(|(c, _)| opaque_color(c)).collect();
-        let engine = runtime()?.queue.lock().map_err(|_| "GPU queue unavailable")?;
-        let mut entries = alloc(&engine.context, 4 * data.len())?;
-        // SAFETY: the host and device buffers have the same length. The copy blocks.
-        unsafe {
-            engine.queue.enqueue_write_buffer(&mut entries, CL_BLOCKING, 0, data.as_flattened(), &[])?;
-        }
-        Ok(Self { entries, centers: alloc(&engine.context, 4 * 256)?, picks: alloc(&engine.context, data.len())?, count: data.len() })
-    }
-
-    pub(super) fn pick(&mut self, centers: &[crate::color::Color], results: &mut [u8]) -> Result<(), Error> {
-        assert_eq!(self.count, results.len());
-        let data: Vec<_> = centers.iter().map(opaque_color).collect();
-        let engine = runtime()?.queue.lock().map_err(|_| "GPU queue unavailable")?;
-        let n = self.count;
-        // SAFETY: the guard owns the allocation until the in-order read
-        // completes, including when setting arguments or enqueueing fails.
-        let event = unsafe { engine.queue.enqueue_write_buffer(&mut self.centers, CL_NON_BLOCKING, 0, data.as_flattened(), &[])? };
-        let mut upload = CenterUpload { data, pending: Some(event) };
-        dispatch!(
-            engine.queue,
-            engine.assign,
-            n.next_multiple_of(BLOCK),
-            BLOCK,
-            self.entries.get(),
-            self.centers.get(),
-            self.picks.get(),
-            n as i32,
-            upload.data.len() as i32
-        );
-        unsafe {
-            engine.queue.enqueue_read_buffer(&self.picks, CL_BLOCKING, 0, results, &[])?;
-            upload.pending = None;
-        }
-        Ok(())
-    }
-}
+mod assign;
+pub(super) use assign::Assignments;

@@ -6,6 +6,10 @@ use std::collections::HashMap;
 /// The caller only retains them for small still images.
 pub(crate) struct Prepared {
     pub(crate) src: Vec<Color>,
+    // Unmerged position in the global histogram, shared with feedback weights.
+    pub(crate) histogram_ids: Vec<u32>,
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub(crate) lookup: Option<std::sync::Mutex<crate::gpu::Assignments>>,
     pub(super) contrast: Vec<f32>,
     pub(super) smooth: Vec<bool>,
     pub(super) dithered: Vec<bool>,
@@ -89,7 +93,16 @@ impl Prepared {
         let contrast = contrast_map(&src, w);
         let smooth = smooth_map(&contrast, w, h);
         let dithered = if may_dither || smooth.contains(&true) { ditherable(pixels, w, h) } else { Vec::new() };
-        Self { src, contrast, smooth, dithered, bands: Vec::new() }
+        Self {
+            src,
+            contrast,
+            smooth,
+            dithered,
+            bands: Vec::new(),
+            histogram_ids: Vec::new(),
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            lookup: None,
+        }
     }
 }
 

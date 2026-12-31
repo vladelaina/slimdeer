@@ -91,7 +91,12 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
 }
 
 fn diffuse<const N: usize>(pixels: &[RGBA], w: usize, pal: &[Color], nearest: &Nearest, maps: &Prepared, dither: f32, out: &mut [u8]) {
-    let Prepared { src, contrast, smooth, dithered, bands } = maps;
+    let Prepared { src, contrast, smooth, dithered, bands, .. } = maps;
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    let picks =
+        if N == 3 && dither == 0. && (2..=256).contains(&pal.len()) { maps.lookup.as_ref().and_then(|lookup| lookup.lock().ok()?.lookup(pal)) } else { None };
+    #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+    let picks: Option<Vec<u8>> = None;
     let find = |c: &Color, hint| if N == 3 { nearest.find_opaque(c, hint) } else { nearest.find(c, hint) };
     let top = 255.0;
     par::fill(out, BAND * w, |offset, band| {
@@ -121,7 +126,10 @@ fn diffuse<const N: usize>(pixels: &[RGBA], w: usize, pal: &[Color], nearest: &N
                     } else {
                         let entry = &mut table[ids[k - offset] as usize];
                         if entry.0 == 256 {
-                            let (i, d) = find(&c, hint);
+                            // Only unmodified pixels can use the histogram. A tie or
+                            // index 255 must honor the original hint and visit order.
+                            let precomputed = picks.as_ref().map(|v| v[maps.histogram_ids[k] as usize]).filter(|&i| i != 255);
+                            let (i, d) = precomputed.map_or_else(|| find(&c, hint), |i| (i, distance(&c, &pal[i as usize])));
                             *entry = (i as u16, d);
                         }
                         (entry.0 as u8, entry.1)
