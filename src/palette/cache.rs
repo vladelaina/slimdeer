@@ -105,6 +105,17 @@ impl Prepared {
     // Keep the hot counters contiguous. The uncached histogram sums equal
     // pixel runs first, which matters when the weighted total exceeds 2^24.
     fn weighted_entries(&self, weights: &[u8]) -> Vec<Entry> {
+        // If even maximum weights sum exactly in f32, one integer add
+        // per pixel gives the same result regardless of run boundaries.
+        const EXACT_COUNT: usize = (1 << f32::MANTISSA_DIGITS) / u8::MAX as usize;
+        let positive = !weights.contains(&0);
+        if positive && self.entries.iter().all(|&(_, count)| count <= EXACT_COUNT as f32) {
+            let mut totals = vec![0u32; self.entries.len()];
+            for (&id, &weight) in self.maps.histogram_ids.iter().zip(weights) {
+                totals[id as usize] += u32::from(weight);
+            }
+            return self.entries.iter().zip(totals).map(|(&(color, _), weight)| (color, weight as f32)).collect();
+        }
         let mut totals = vec![0f32; self.entries.len()];
         let mut last = self.maps.histogram_ids[0];
         let mut run = 0f32;
@@ -119,7 +130,7 @@ impl Prepared {
         totals[last as usize] += run;
         // Every entry came from at least one pixel. A positive weight
         // everywhere leaves the order and length of the histogram intact.
-        if !weights.contains(&0) {
+        if positive {
             return self.entries.iter().zip(totals).map(|(&(color, _), weight)| (color, weight)).collect();
         }
         self.entries.iter().zip(totals).filter_map(|(&(color, _), weight)| (weight > 0.).then_some((color, weight))).collect()
@@ -140,6 +151,37 @@ mod tests {
             let mut counts = histogram(&pixels, Some(&weights));
             sort_counts(&mut counts);
             assert_eq!(prepared.weighted_entries(&weights), convert_counts(&counts));
+        }
+    }
+
+    #[test]
+    fn weighted_counts_match_run_order_at_f32_limit() {
+        for n in [65_793, 65_794, 65_797] {
+            let pixels = vec![RGBA::new(80, 130, 20, 255); n];
+            let weights = vec![255; n];
+            let prepared = Prepared::new(&pixels, n, 1, false, Device::Cpu).unwrap();
+            assert_eq!(prepared.weighted_entries(&weights), convert_counts(&histogram(&pixels, Some(&weights))));
+        }
+    }
+
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    #[test]
+    #[ignore = "requires an OpenCL GPU"]
+    fn small_palettes_and_reused_buffers_match_cpu() {
+        for (w, h) in [(263, 137), (193, 101)] {
+            let pixels: Vec<_> = (0..w * h).map(|i| RGBA::new(i as u8, (i >> 8) as u8, (i * 13) as u8, 255)).collect();
+            let cpu = Prepared::new(&pixels, w, h, false, Device::Cpu).unwrap();
+            let gpu = Prepared::new(&pixels, w, h, false, Device::Gpu).unwrap();
+            assert!(gpu.maps.lookup.is_some());
+            for colors in [15, 16, 23, 31, 32] {
+                let expected = cpu.centers(None, colors, 3, Device::Cpu).unwrap();
+                let actual = gpu.centers(None, colors, 3, Device::Gpu).unwrap();
+                assert_eq!(expected, actual);
+                let mut palette = super::super::palette_colors(expected);
+                palette[1] = palette[0];
+                let indices = |p: &Prepared| remap::remap(&pixels, w, h, &palette, 0., Some(&p.maps));
+                assert!(indices(&cpu) == indices(&gpu));
+            }
         }
     }
 

@@ -1,7 +1,26 @@
 //! Keep nested searches for independent WebPs from delaying each other.
 //! Respect the caller's Rayon budget, including RAYON_NUM_THREADS.
 use super::MAX_FILES;
-use rayon::ThreadPoolBuilder;
+use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
+
+// A shared Rayon pool may be running several files. Only a dedicated
+// file pool can offer its whole budget to that file's nested searches.
+#[cfg(feature = "gpu")]
+thread_local! {
+    static FILE_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn file_workers() -> usize {
+    FILE_WORKERS.get()
+}
+
+pub(crate) fn file_pool(workers: usize) -> Result<ThreadPool, ThreadPoolBuildError> {
+    let builder = ThreadPoolBuilder::new().num_threads(workers);
+    #[cfg(feature = "gpu")]
+    let builder = builder.start_handler(move |_| FILE_WORKERS.set(workers));
+    builder.build()
+}
 
 fn allocation(pixels: &[usize], budget: usize) -> Option<Vec<usize>> {
     // Short searches are cheaper to schedule on the shared pool.
@@ -41,7 +60,7 @@ pub(super) fn map<T: AsRef<[u8]> + Sync, R: Send>(group: &[T], process: &(impl F
     let sizes = allocation(&pixels, budget)?;
     // Start all pools before dispatch. A failed build can safely fall
     // back to the shared pool without running any input twice.
-    let pools = sizes.into_iter().map(|n| ThreadPoolBuilder::new().num_threads(n).build()).collect::<Result<Vec<_>, _>>().ok()?;
+    let pools = sizes.into_iter().map(file_pool).collect::<Result<Vec<_>, _>>().ok()?;
     let jobs: Vec<_> = group.iter().zip(&pools).collect();
     Some(crate::par::map(&jobs, |(input, pool)| pool.install(|| process(input.as_ref()))))
 }

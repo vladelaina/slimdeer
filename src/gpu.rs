@@ -26,6 +26,7 @@ use crate::codec::Error;
 const BLOCK: usize = 128;
 const TILE: usize = 16;
 
+mod cache;
 mod runtime;
 use runtime::runtime;
 
@@ -44,8 +45,8 @@ struct Engine {
     vertical: Kernel,
     maps: Kernel,
     assign: Kernel,
-    lut: Buffer<f32>,
-    coefficients: Buffer<f32>,
+    tables: Arc<Tables>,
+    assignments: assign::Pool,
     scratch: Option<Scratch>,
 }
 
@@ -201,10 +202,14 @@ macro_rules! dispatch {
     }};
 }
 
-impl Engine {
-    fn new(context: Arc<Context>, program: &Program, tiled: bool) -> Result<Self, Error> {
-        let queue = CommandQueue::create_default(&context, 0)?;
-        let convert = Kernel::create(program, "convert_level")?;
+// Immutable after the blocking uploads, so all queues in the context can share them.
+struct Tables {
+    lut: Buffer<f32>,
+    coefficients: Buffer<f32>,
+}
+
+impl Tables {
+    fn new(context: &Context, queue: &CommandQueue) -> Result<Self, Error> {
         // Reuse the CPU's exact sRGB conversion for every (alpha, value)
         // pair, including the captured 8-bit lookup for opaque pixels.
         let encoded = EncodedSrgb {
@@ -216,18 +221,30 @@ impl Engine {
         let table = [0.1, 0.9].map(|bg| pipeline::linearize(&encoded, bg)[0].clone()).concat();
         let gaussian = create_recursive_gaussian(1.5);
         let coeff = [gaussian.mul_in, gaussian.mul_prev, gaussian.mul_prev2].concat();
-        let mut lut = alloc(&context, table.len())?;
-        let mut coefficients = alloc(&context, coeff.len() * 4)?;
+        let mut lut = alloc(context, table.len())?;
+        let mut coefficients = alloc(context, coeff.len() * 4)?;
         // SAFETY: blocking copies into buffers sized exactly as the slices.
         unsafe {
             queue.enqueue_write_buffer(&mut lut, CL_BLOCKING, 0, &table, &[])?;
             queue.enqueue_write_buffer(&mut coefficients, CL_BLOCKING, 0, coeff.as_flattened(), &[])?;
         }
+        Ok(Self { lut, coefficients })
+    }
+}
+
+impl Engine {
+    fn new(context: Arc<Context>, program: &Program, tiled: bool, shared: Option<Arc<Tables>>) -> Result<Self, Error> {
+        let queue = CommandQueue::create_default(&context, 0)?;
+        let convert = Kernel::create(program, "convert_level")?;
+        let tables = match shared {
+            Some(tables) => tables,
+            None => Arc::new(Tables::new(&context, &queue)?),
+        };
         Ok(Self {
             context,
             queue,
-            lut,
-            coefficients,
+            tables,
+            assignments: assign::Pool::default(),
             scratch: None,
             readback: Vec::new(),
             indices: Vec::new(),
@@ -289,7 +306,7 @@ impl Engine {
                 s.pixels.get(),
                 s.palette.get(),
                 indexed as i32,
-                self.lut.get(),
+                self.tables.lut.get(),
                 s.linear[(i + 1) % 2].get(),
                 s.linear[i % 2].get(),
                 p.xyb.get(),
@@ -307,7 +324,7 @@ impl Engine {
                 p.xyb.get(),
                 level.source.xyb.get(),
                 s.tmp.get(),
-                self.coefficients.get(),
+                self.tables.coefficients.get(),
                 w,
                 h,
                 planes as i32,
@@ -320,7 +337,7 @@ impl Engine {
                 64,
                 s.tmp.get(),
                 p.blur.get(),
-                self.coefficients.get(),
+                self.tables.coefficients.get(),
                 w,
                 h,
                 planes as i32,

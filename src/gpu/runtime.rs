@@ -6,7 +6,6 @@ use opencl3::{
     device::{Device, CL_DEVICE_TYPE_GPU, CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT},
     kernel::Kernel,
     platform::get_platforms,
-    program::Program,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -44,7 +43,7 @@ impl Runtime {
         // Compile only one program on the normal path. Some drivers limit
         // the kernel's work group size more strictly than the device limit.
         let build = |opts: &str| -> Result<_, Error> {
-            let program = Program::create_and_build_from_source(&context, include_str!("ssim.cl"), opts)?;
+            let program = super::cache::build(&context, &device, opts)?;
             let convert = Kernel::create(&program, "convert_level")?;
             Ok((program, convert))
         };
@@ -57,8 +56,10 @@ impl Runtime {
 
         // Additional queues are optional. A constrained device can share
         // the first queue for both tasks, as can a single-threaded build.
-        let engine = || Engine::new(context.clone(), &program, tiled).map(Mutex::new);
-        let mut scores = vec![engine()?];
+        let first = Engine::new(context.clone(), &program, tiled, None)?;
+        let tables = first.tables.clone();
+        let engine = || Engine::new(context.clone(), &program, tiled, Some(tables.clone())).map(Mutex::new);
+        let mut scores = vec![Mutex::new(first)];
         let mut colors = Vec::new();
         if crate::par::can_overlap() {
             let wide = !device.host_unified_memory().unwrap_or(true) && device.global_mem_size().unwrap_or(0) >= 4 * 1024 * 1024 * 1024;

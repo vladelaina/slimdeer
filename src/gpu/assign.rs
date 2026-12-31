@@ -9,10 +9,53 @@ use std::{ptr, sync::Mutex};
 /// and one index per entry cross the bus each round.
 pub(crate) struct Assignments {
     lane: &'static Mutex<Engine>,
+    count: usize,
+    buffers: Option<Buffers>,
+}
+
+struct Buffers {
+    capacity: usize,
     entries: Buffer<f32>,
     centers: Buffer<f32>,
     picks: Buffer<u8>,
-    count: usize,
+}
+
+// A queue can serve overlapping searches. Only idle buffers are in the pool.
+// Two sets of 256K entries cap retained storage at about 8.5 MiB per queue.
+#[derive(Default)]
+pub(super) struct Pool(Vec<Buffers>);
+
+impl Pool {
+    fn acquire(&mut self, ctx: &opencl3::context::Context, count: usize) -> Result<Buffers, Error> {
+        if let Some(i) = self.0.iter().position(|b| b.capacity >= count) {
+            return Ok(self.0.swap_remove(i));
+        }
+        // All idle buffers are too small. Free them before allocating.
+        self.0.clear();
+        Ok(Buffers { capacity: count, entries: alloc(ctx, 4 * count)?, centers: alloc(ctx, 4 * 256)?, picks: alloc(ctx, count)? })
+    }
+
+    fn release(&mut self, buffers: Buffers) {
+        if buffers.capacity > 1 << 18 {
+            return;
+        }
+        if self.0.len() < 2 {
+            self.0.push(buffers);
+        } else {
+            let smaller = usize::from(self.0[1].capacity < self.0[0].capacity);
+            if self.0[smaller].capacity < buffers.capacity {
+                self.0[smaller] = buffers;
+            }
+        }
+    }
+}
+
+impl Drop for Assignments {
+    fn drop(&mut self) {
+        if let (Some(buffers), Ok(mut engine)) = (self.buffers.take(), self.lane.lock()) {
+            engine.assignments.release(buffers);
+        }
+    }
 }
 
 fn opaque_color(c: &crate::color::Color) -> [f32; 4] {
@@ -23,13 +66,14 @@ impl Assignments {
     pub(crate) fn new(colors: &[(crate::color::Color, f32)]) -> Result<Self, Error> {
         let data: Vec<_> = colors.iter().map(|(c, _)| opaque_color(c)).collect();
         let lane = runtime()?.color();
-        let engine = lane.lock().map_err(|_| "GPU queue unavailable")?;
-        let mut entries = alloc(&engine.context, 4 * data.len())?;
-        // SAFETY: the host and device buffers have the same length. The copy blocks.
+        let mut engine = lane.lock().map_err(|_| "GPU queue unavailable")?;
+        let Engine { context, assignments, queue, .. } = &mut *engine;
+        let mut buffers = assignments.acquire(context, data.len())?;
+        // SAFETY: write only the active prefix. The copy blocks.
         unsafe {
-            engine.queue.enqueue_write_buffer(&mut entries, CL_BLOCKING, 0, data.as_flattened(), &[])?;
+            queue.enqueue_write_buffer(&mut buffers.entries, CL_BLOCKING, 0, data.as_flattened(), &[])?;
         }
-        Ok(Self { lane, entries, centers: alloc(&engine.context, 4 * 256)?, picks: alloc(&engine.context, data.len())?, count: data.len() })
+        Ok(Self { lane, buffers: Some(buffers), count: data.len() })
     }
 
     pub(crate) fn lookup(&mut self, centers: &[crate::color::Color]) -> Option<Vec<u8>> {
@@ -43,23 +87,24 @@ impl Assignments {
         let data: Vec<_> = centers.iter().map(opaque_color).collect();
         let engine = self.lane.lock().map_err(|_| "GPU queue unavailable")?;
         let n = self.count;
+        let buffers = self.buffers.as_mut().expect("buffers returned only on drop");
         // SAFETY: the guard owns the allocation until the in-order read
         // completes, including when setting arguments or enqueueing fails.
-        let event = unsafe { engine.queue.enqueue_write_buffer(&mut self.centers, CL_NON_BLOCKING, 0, data.as_flattened(), &[])? };
+        let event = unsafe { engine.queue.enqueue_write_buffer(&mut buffers.centers, CL_NON_BLOCKING, 0, data.as_flattened(), &[])? };
         let mut upload = Upload { data, pending: Some(event) };
         dispatch!(
             engine.queue,
             engine.assign,
             n.next_multiple_of(BLOCK),
             BLOCK,
-            self.entries.get(),
-            self.centers.get(),
-            self.picks.get(),
+            buffers.entries.get(),
+            buffers.centers.get(),
+            buffers.picks.get(),
             n as i32,
             upload.data.len() as i32
         );
         unsafe {
-            engine.queue.enqueue_read_buffer(&self.picks, CL_BLOCKING, 0, results, &[])?;
+            engine.queue.enqueue_read_buffer(&buffers.picks, CL_BLOCKING, 0, results, &[])?;
             upload.pending = None;
         }
         Ok(())

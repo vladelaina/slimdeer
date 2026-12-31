@@ -29,6 +29,7 @@
 
 mod early;
 mod lossless;
+mod schedule;
 use early::Early;
 use lossless::Lossless;
 use rgb::{ComponentBytes, FromSlice};
@@ -161,13 +162,13 @@ pub fn compress_webp(input: &[u8], settings: &Settings) -> Result<CompressedWebp
     let reference_quality = options.reference_quality.filter(|_| settings.target.is_none());
     let early = cfg!(feature = "parallel") && (shared.is_some() || w * h <= par::WORKING_PIXELS);
     let alpha_effort = if w * h > PARALLEL_PIXELS { options.large_alpha_effort } else { options.method };
-    let mut png_search = || search.compress_ahead(settings, Lossless::prepare).map_err(|e| e.to_string());
+    let png_search = || search.compress_ahead(settings, Lossless::prepare).map_err(|e| e.to_string());
     let lossy_source = || -> Result<_, String> {
         let lossies = Lossies::new(&bitmap.pixels, w, h, settings, alpha_effort, shared).map_err(|e| e.to_string())?;
         let ahead = if early { Early::prepare(&lossies, reference_quality, tick) } else { Early::default() };
         Ok((lossies, ahead))
     };
-    let (png, lossies) = if w * h <= PARALLEL_PIXELS { par::join(png_search, lossy_source) } else { (png_search(), lossy_source()) };
+    let (png, lossies) = schedule::initial(w * h, settings.device, png_search, lossy_source);
     let (mut png, prepared) = png?;
     let (lossies, Early { probe, probe_ms, rounds }) = lossies?;
     profile.png = tick() - t;

@@ -73,8 +73,17 @@ fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: us
     let opaque = entries.iter().all(|(c, _)| c[..3] == c[3..]) && centers.iter().all(|c| c[..3] == c[3..]);
     // Small palettes and histograms cost more to transfer than to search locally.
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    let mut gpu =
-        (device == Device::Gpu && opaque && entries.len() >= 16_384 && centers.len() >= 32).then(|| crate::gpu::Assignments::new(entries)).transpose()?;
+    let mut gpu = if device == Device::Gpu && opaque && entries.len() >= 16_384 && centers.len() >= 16 {
+        // Smaller palettes used to run entirely on CPU. Keep that path
+        // available when the optional GPU allocation or dispatch fails.
+        match crate::gpu::Assignments::new(entries) {
+            Ok(assignments) => Some(assignments),
+            Err(_) if centers.len() < 32 => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
     #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
     let _ = device;
     for it in 0..iterations {
@@ -84,7 +93,14 @@ fn kmeans(entries: &[Entry], centers: &mut [Color], fixed: usize, iterations: us
         // CHUNK-sized parts and color order, so the centers come out the same.
         let use_hint = it > 0 || previous.is_some();
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-        let accelerated = gpu.as_mut().map(|g| g.pick(centers, &mut picks)).transpose()?.is_some();
+        let accelerated = match gpu.as_mut().map(|g| g.pick(centers, &mut picks)) {
+            Some(Ok(())) => true,
+            Some(Err(err)) if centers.len() >= 32 => return Err(err),
+            _ => {
+                gpu = None;
+                false
+            }
+        };
         #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
         let accelerated = false;
         if accelerated {

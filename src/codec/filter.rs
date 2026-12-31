@@ -103,6 +103,39 @@ unsafe fn avx2_cost(row: &[u8]) -> u64 {
     lanes.iter().sum::<u64>() + scalar_cost(tail)
 }
 
+// Process 16 residuals at once. Strict comparisons preserve Paeth's
+// left, above, upper-left tie priority. Return the first scalar tail index.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn paeth_blocks(row: &[u8], prev: &[u8], out: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    assert_eq!(row.len(), prev.len());
+    assert_eq!(row.len(), out.len());
+    let mut i = 1;
+    while i + 16 <= row.len() {
+        // SAFETY: each load (including the left neighbours) and store
+        // stays inside its row. Widen before computing signed differences.
+        unsafe {
+            let widen = |s: &[u8]| _mm256_cvtepu8_epi16(_mm_loadu_si128(s.as_ptr().cast()));
+            let a = widen(&row[i - 1..]);
+            let b = widen(&prev[i..]);
+            let c = widen(&prev[i - 1..]);
+            let da = _mm256_sub_epi16(b, c);
+            let db = _mm256_sub_epi16(a, c);
+            let pa = _mm256_abs_epi16(da);
+            let pb = _mm256_abs_epi16(db);
+            let pc = _mm256_abs_epi16(_mm256_add_epi16(da, db));
+            let ab = _mm256_blendv_epi8(a, b, _mm256_cmpgt_epi16(pa, pb));
+            let pred = _mm256_blendv_epi8(ab, c, _mm256_cmpgt_epi16(_mm256_min_epi16(pa, pb), pc));
+            let bytes = _mm_packus_epi16(_mm256_castsi256_si128(pred), _mm256_extracti128_si256::<1>(pred));
+            let pixels = _mm_loadu_si128(row[i..].as_ptr().cast());
+            _mm_storeu_si128(out[i..].as_mut_ptr().cast(), _mm_sub_epi8(pixels, bytes));
+        }
+        i += 16;
+    }
+    i
+}
+
 fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, palette: bool, out: &mut [u8]) {
     match kind {
         0 => return out.copy_from_slice(row),
@@ -129,7 +162,15 @@ fn apply(kind: u8, row: &[u8], prev: &[u8], bpp: usize, palette: bool, out: &mut
                 out[i] = row[i].wrapping_sub(((row[i - 1] as u16 + prev[i] as u16) / 2) as u8);
             }
         } else {
-            for i in 1..row.len() {
+            let start = 1;
+            #[cfg(target_arch = "x86_64")]
+            let start = if row.len() >= 17 && is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is supported. The first pixel is already written.
+                unsafe { paeth_blocks(row, prev, out) }
+            } else {
+                start
+            };
+            for i in start..row.len() {
                 let (a, b, c) = (row[i - 1], prev[i], prev[i - 1]);
                 let (da, db) = (b as i16 - c as i16, a as i16 - c as i16);
                 let (pa, pb, pc) = (da.abs(), db.abs(), (da + db).abs());
@@ -174,7 +215,7 @@ mod tests {
     #[test]
     fn palette_filters_match_generic_filters_at_block_edges() {
         // Include the first pixel, first row, partial block and Paeth ties.
-        for (w, h) in [(1, 1), (17, 3), (259, 65)] {
+        for (w, h) in [(1, 1), (16, 2), (17, 3), (18, 5), (32, 2), (33, 3), (259, 65)] {
             let rows: Vec<Vec<u8>> = (0..h).map(|y| (0..w).map(|x| ((x * x + 31 * y + x * y) % 256) as u8).collect()).collect();
             for strategy in [Strategy::Fixed(3), Strategy::Fixed(4), Strategy::Adaptive] {
                 assert_eq!(filter_rows(&rows, 1, strategy, true), filter_rows(&rows, 1, strategy, false));

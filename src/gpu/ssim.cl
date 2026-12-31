@@ -139,6 +139,8 @@ kernel void horizontal(global const float *img, global const float *ref, global 
     }
     // At x=8 the three vectors cover samples 2..13. The two taps are
     // ten pixels apart, so advancing by four needs only four new loads.
+    // Select the second factor once per plane. The mean uses the identity.
+    const global float *factor = op == 1 ? img : ref;
     float4 p0, p1, p2;
     if (x + 7 < w) {
         for (int j = 0; j < 4; ++j) {
@@ -149,8 +151,10 @@ kernel void horizontal(global const float *img, global const float *ref, global 
     }
     for (; x + 7 < w; x += 4) {
         float4 next;
-        for (int j = 0; j < 4; ++j)
-            next[j] = sample_at(img, ref, min(x+j+6, w-1)*h, op);
+        for (int j = 0; j < 4; ++j) {
+            int k = min(x+j+6, w-1)*h;
+            next[j] = img[k] * (op == 0 ? 1.f : factor[k]);
+        }
         float4 s = p0 + (float4)(p2.zw, next.xy);
         p0 = p1;
         p1 = p2;

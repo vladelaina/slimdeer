@@ -12,6 +12,9 @@
 // Author: Skal (pascal.massimino@gmail.com)
 
 #include <assert.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include <math.h>
 #include <stdlib.h>  // for abs()
 #include <string.h>
@@ -596,6 +599,32 @@ static WEBP_INLINE score_t RDScoreTrellis(int lambda, score_t rate,
 // Coefficient type.
 enum { TYPE_I16_AC = 0, TYPE_I16_DC = 1, TYPE_CHROMA_A = 2, TYPE_I4_AC = 3 };
 
+// The last coefficient with x*x > q*q/4 in zigzag order. Compare signed
+// limits directly so that even -32768 needs no special absolute value.
+static WEBP_INLINE int LastCoefficient(const int16_t in[16], int first, int q) {
+  const int edge = q >> 1;
+  int n;
+#if defined(__x86_64__) || defined(_M_X64)
+  const __m128i hi = _mm_set1_epi16((short)edge);
+  const __m128i lo = _mm_set1_epi16((short)-edge);
+  const __m128i x = _mm_loadu_si128((const __m128i*)in);
+  const __m128i y = _mm_loadu_si128((const __m128i*)(in + 8));
+  const __m128i a = _mm_or_si128(_mm_cmpgt_epi16(x, hi), _mm_cmpgt_epi16(lo, x));
+  const __m128i b = _mm_or_si128(_mm_cmpgt_epi16(y, hi), _mm_cmpgt_epi16(lo, y));
+  const int mask = _mm_movemask_epi8(_mm_packs_epi16(a, b)) & (0xffff << first);
+  if (mask != 0) {
+    for (n = 15; n >= first; --n) {
+      if (mask & (1 << kZigzag[n])) return n;
+    }
+  }
+#else
+  for (n = 15; n >= first; --n) {
+    if (abs(in[kZigzag[n]]) > edge) return n;
+  }
+#endif
+  return first - 1;
+}
+
 static int TrellisQuantizeBlock(const VP8Encoder* WEBP_RESTRICT const enc,
                                 int16_t in[16], int16_t out[16],
                                 int ctx0, int coeff_type,
@@ -615,22 +644,24 @@ static int TrellisQuantizeBlock(const VP8Encoder* WEBP_RESTRICT const enc,
 
   {
     score_t cost;
-    const int thresh = mtx->q[1] * mtx->q[1] / 4;
     const int last_proba = probas[VP8EncBands[first]][ctx0][0];
 
-    // compute the position of the last interesting coefficient
-    last = first - 1;
-    for (n = 15; n >= first; --n) {
-      const int j = kZigzag[n];
-      const int err = in[j] * in[j];
-      if (err > thresh) {
-        last = n;
-        break;
-      }
-    }
+    last = LastCoefficient(in, first, mtx->q[1]);
     // we don't need to go inspect up to n = 16 coeffs. We can just go up
     // to last + 1 (inclusive) without losing much.
     if (last < 15) ++last;
+
+    // Only the first node remains and its only admissible level is zero.
+    // As in the normal skip path, preserve the separately coded I16 DC.
+    if (last == first) {
+      const int j = kZigzag[first];
+      const uint32_t coeff = abs(in[j]) + mtx->sharpen[j];
+      if (QUANTDIV(coeff, mtx->iq[j], BIAS(0x80)) == 0) {
+        memset(in + first, 0, (16 - first) * sizeof(*in));
+        memset(out + first, 0, (16 - first) * sizeof(*out));
+        return 0;
+      }
+    }
 
     // compute 'skip' score. This is the max score one can do.
     cost = VP8BitCost(0, last_proba);
@@ -700,7 +731,8 @@ static int TrellisQuantizeBlock(const VP8Encoder* WEBP_RESTRICT const enc,
       best_cur_score =
           ss_prev[-MIN_DELTA].score + RDScoreTrellis(lambda, cost, 0);
       best_prev = -MIN_DELTA;
-      for (p = -MIN_DELTA + 1; p <= MAX_DELTA; ++p) {
+      // All predecessors of the first coefficient share costs and score.
+      for (p = -MIN_DELTA + 1; n != first && p <= MAX_DELTA; ++p) {
         // Dead nodes (with ss_prev[p].score >= MAX_COST) are automatically
         // eliminated since their score can't be better than the current best.
         cost = VP8LevelCost(ss_prev[p].costs, level);
@@ -1028,6 +1060,13 @@ static void PickBestIntra16(VP8EncIterator* WEBP_RESTRICT const it,
 
     // Measure RD-score
     rd_cur->D = VP8SSE16x16(src, tmp_dst);
+    // Remaining costs are nonnegative. Keep the first mode on ties and
+    // always run the flatness refinement while it can affect later modes.
+    if (mode > 0 && !is_flat &&
+        (score_t)VP8FixedCostsI16[mode] * lambda +
+                RD_DISTO_MULT * rd_cur->D >= rd_best->score) {
+      continue;
+    }
     rd_cur->SD =
         tlambda ? MULT_8B(tlambda, VP8TDisto16x16(src, tmp_dst, kWeightY)) : 0;
     rd_cur->H = VP8FixedCostsI16[mode];

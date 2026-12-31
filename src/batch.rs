@@ -1,7 +1,7 @@
 //! Bounded scheduling for independent still images, with input-order results.
 //! Large still WebP jobs can use separate bounded pools for nested operations.
 #[cfg(all(feature = "parallel", feature = "webp", not(target_arch = "wasm32")))]
-mod pools;
+pub(crate) mod pools;
 use crate::{apng, par};
 
 /// The caller can read and release files in groups of this size.

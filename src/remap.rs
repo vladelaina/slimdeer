@@ -114,6 +114,18 @@ fn diffuse<const N: usize>(pixels: &[RGBA], w: usize, pal: &[Color], nearest: &N
             for i in 0..w {
                 let x = if ltr { i } else { w - 1 - i };
                 let k = y * w + x;
+                // A unique GPU pick needs neither distance nor a band cache
+                // entry if no error arrives or leaves. Keep the next hint.
+                if let Some(picks) = &picks {
+                    if !smooth[k] && err[cur + x + 1] == [0.; N] {
+                        let j = picks[maps.histogram_ids[k] as usize];
+                        if j != u8::MAX {
+                            hint = Some(j);
+                            band[k - offset] = j;
+                            continue;
+                        }
+                    }
+                }
                 let c = src[k];
                 if N == DIM && !dithered[k] {
                     band[k - offset] = find(&c, hint).0;

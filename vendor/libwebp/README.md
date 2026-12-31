@@ -19,7 +19,10 @@ same bytes for the same input, as slimdeer's PNG output does.
   the two headers separately and reuse the completed token partitions.
 - In `src/enc/quant_enc.c`, the intra 4×4 search skips modes when the header
   cost alone or the header cost plus reconstruction error already matches
-  or exceeds the best score. Equal scores keep the earlier mode.
+  or exceeds the best score. The 16?16 search uses the same bound once
+  flatness is settled. Equal scores keep the earlier mode. Trellis quantization
+  skips duplicate initial states and all-zero paths, and uses SSE2 on x86-64
+  to locate significant coefficients before scanning in zigzag order.
 - The local change in `src/enc/filter_enc.c` uses `glue/filter_ssim.h` for
   filter selection. It factors the 7×7 integer kernel into two passes and
   reuses identical planes within a macroblock. It keeps the reference SSIM
