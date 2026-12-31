@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SOURCE: &str = include_str!("ssim.cl");
+const SOURCE: &str = concat!(include_str!("ssim.cl"), "\n", include_str!("opaque.cl"));
 const LIMIT: usize = 16 * 1024 * 1024;
 
 fn directory() -> Option<PathBuf> {

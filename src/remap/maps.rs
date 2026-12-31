@@ -23,6 +23,31 @@ pub(super) struct Band {
 }
 
 impl Band {
+    // Use a band number to reuse one dense table without clearing it.
+    // First occurrence still assigns local IDs in pixel order.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    fn indexed(ids: &[u32], w: usize, count: usize) -> Vec<Self> {
+        let mut slots = vec![(u32::MAX, 0u32); count];
+        ids.chunks(BAND * w)
+            .enumerate()
+            .map(|(band, part)| {
+                let mut colors = 0;
+                let ids = part
+                    .iter()
+                    .map(|&id| {
+                        let slot = &mut slots[id as usize];
+                        if slot.0 != band as u32 {
+                            *slot = (band as u32, colors as u32);
+                            colors += 1;
+                        }
+                        slot.1
+                    })
+                    .collect();
+                Self { ids, colors }
+            })
+            .collect()
+    }
+
     // Bound both memory and probe length. If a cluster gets too long the
     // caller rebuilds the entire band with the ordinary randomized map.
     fn compact(part: &[RGBA]) -> Option<Self> {
@@ -61,9 +86,34 @@ impl Band {
 
 impl Prepared {
     pub fn new(pixels: &[RGBA], w: usize, h: usize) -> Self {
-        let mut maps = Self::prepare(pixels, w, h, true);
+        Self::prepare(pixels, w, h, true).with_bands(pixels, w)
+    }
+
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub(crate) fn indexed(w: usize, h: usize, entries: &[(Color, f32)], ids: Vec<u32>, source: &crate::gpu::Source) -> Option<Self> {
+        let (device, (src, bands)) = par::join(
+            || {
+                let lookup = crate::gpu::Assignments::new(entries).ok()?;
+                let (contrast, smooth) = source.maps(&lookup, w, h, SMOOTH_RADIUS, FADE_FROM).ok()?;
+                Some((lookup, contrast, smooth))
+            },
+            || {
+                let mut src = vec![[0.; DIM]; w * h];
+                par::fill(&mut src, 8192, |offset, chunk| {
+                    for (p, &id) in chunk.iter_mut().zip(&ids[offset..]) {
+                        *p = entries[id as usize].0;
+                    }
+                });
+                (src, Band::indexed(&ids, w, entries.len()))
+            },
+        );
+        let (lookup, contrast, smooth) = device?;
+        Some(Self { src, histogram_ids: ids, lookup: Some(std::sync::Mutex::new(lookup)), contrast, smooth, dithered: vec![true; w * h], bands })
+    }
+
+    fn with_bands(mut self, pixels: &[RGBA], w: usize) -> Self {
         let bands: Vec<_> = pixels.chunks(BAND * w).collect();
-        maps.bands = par::map(&bands, |part| {
+        self.bands = par::map(&bands, |part| {
             if let Some(band) = Band::compact(part) {
                 return band;
             }
@@ -77,7 +127,7 @@ impl Prepared {
                 .collect();
             Band { ids, colors: lookup.len() }
         });
-        maps
+        self
     }
 
     pub(super) fn prepare(pixels: &[RGBA], w: usize, h: usize, may_dither: bool) -> Self {
@@ -197,6 +247,62 @@ fn smooth_map(contrast: &[f32], w: usize, h: usize) -> Vec<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    #[test]
+    #[ignore = "requires an OpenCL GPU"]
+    fn indexed_maps_and_dither_match_host_including_ties() {
+        let (w, h) = (521, 235);
+        let pixels: Vec<_> = (0..w * h)
+            .map(|i| {
+                if i / w < 128 {
+                    let x = (i % w / 3) as u8;
+                    RGBA::new(40 + x, 90 + (i / w) as u8, 200 - x, 255)
+                } else {
+                    RGBA::new(i as u8, (i >> 8) as u8, (i * 31) as u8, 255)
+                }
+            })
+            .collect();
+        let cpu = Prepared::new(&pixels, w, h);
+        let grid = crate::gpu::Source::histogram(&pixels, 1 << 18).unwrap();
+        let entries: Vec<_> = grid.counts.iter().map(|&(p, w)| (to_color(p), w)).collect();
+        let gpu = Prepared::indexed(w, h, &entries, grid.ids, &grid.source).unwrap();
+        assert!(cpu.smooth.contains(&true) && cpu.smooth.contains(&false));
+        assert!(cpu.src == gpu.src && cpu.smooth == gpu.smooth && cpu.dithered == gpu.dithered);
+        assert!(cpu.contrast.iter().map(|v| v.to_bits()).eq(gpu.contrast.iter().map(|v| v.to_bits())));
+        assert_eq!(cpu.bands.len(), gpu.bands.len());
+        assert!(cpu.bands.iter().zip(&gpu.bands).all(|(a, b)| a.ids == b.ids && a.colors == b.colors));
+        for size in [3, 23, 256] {
+            let mut palette: Vec<_> = (0..size).map(|i| pixels[i * pixels.len() / size]).collect();
+            palette[1] = palette[0];
+            for dither in [0., 0.5, 1.] {
+                let run = |maps: &Prepared| super::super::remap(&pixels, w, h, &palette, dither, Some(maps));
+                assert!(run(&cpu) == run(&gpu), "palette {size}, dither {dither}");
+            }
+        }
+    }
+
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    #[test]
+    #[ignore = "requires an OpenCL GPU"]
+    fn two_neighbor_bounds_preserve_the_exact_winner() {
+        let color = |x: f32| [x, 0., 0., x, 0., 0.];
+        let palette = [color(0.), color(4.), color(16.)];
+        let mut lookup = crate::gpu::Assignments::new(&[(color(1.), 1.), (color(2.), 1.)]).unwrap();
+        let pairs = lookup.neighbors(&palette).unwrap();
+        let pick = |i: usize, x| super::super::bounded_pick(pairs[i], &color(i as f32 + 1.), &color(x), &palette);
+        assert_eq!(pick(0, 1.5), Some((0, 2.25)));
+        assert_eq!(pick(0, 3.), Some((1, 1.)));
+        assert_eq!(pick(0, 2.), None);
+        assert_eq!(pick(0, 2.00001), None);
+        assert_eq!(pick(0, 8.), None);
+        assert_eq!(pick(1, 3.), None);
+        let mut last = [color(20.); 256];
+        last[255] = color(1.);
+        let pairs = lookup.neighbors(&last).unwrap();
+        assert_eq!(pairs[0][0] as u8, u8::MAX);
+        assert_eq!(super::super::bounded_pick(pairs[0], &color(1.), &color(1.5), &last), None);
+    }
+
     #[test]
     fn compact_bands_preserve_first_occurrence_and_fall_back() {
         let black = RGBA::new(0, 0, 0, 255);

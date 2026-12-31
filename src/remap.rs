@@ -90,11 +90,45 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
     out
 }
 
+// For opaque colors the six-term distance is the squared Euclidean
+// distance in three dimensions. Use the GPU's conservative bounds only
+// within their open balls. The hint and visit order still decide ties.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn bounded_pick([first, second]: [u32; 2], c: &Color, want: &Color, pal: &[Color]) -> Option<(u8, f32)> {
+    let (a, b) = (first as u8, second as u8);
+    let shift = distance(c, want);
+    if a == u8::MAX || shift >= f32::from_bits(second & !255) {
+        return None;
+    }
+    let da = distance(want, &pal[a as usize]);
+    if shift < f32::from_bits(first & !255) {
+        return Some((a, da));
+    }
+    let db = distance(want, &pal[b as usize]);
+    // Also leave near ties to the original search. This gap implies
+    // more than 0.002 in unsquared distance even after rounding.
+    if (da - db).abs() <= 0.002 * (1. + da + db) {
+        return None;
+    }
+    Some(if da < db { (a, da) } else { (b, db) })
+}
+
 fn diffuse<const N: usize>(pixels: &[RGBA], w: usize, pal: &[Color], nearest: &Nearest, maps: &Prepared, dither: f32, out: &mut [u8]) {
     let Prepared { src, contrast, smooth, dithered, bands, .. } = maps;
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    let picks =
-        if N == 3 && dither == 0. && (2..=256).contains(&pal.len()) { maps.lookup.as_ref().and_then(|lookup| lookup.lock().ok()?.lookup(pal)) } else { None };
+    let neighbors = if N == 3 && dither == 0. && (3..=256).contains(&pal.len()) && src.len() >= crate::gpu::Source::MIN_PIXELS {
+        maps.lookup.as_ref().and_then(|lookup| lookup.lock().ok()?.neighbors(pal).ok())
+    } else {
+        None
+    };
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    let picks = if let Some(pairs) = &neighbors {
+        Some(pairs.iter().map(|pair| pair[0] as u8).collect::<Vec<_>>())
+    } else if N == 3 && dither == 0. && (2..=256).contains(&pal.len()) {
+        maps.lookup.as_ref().and_then(|lookup| lookup.lock().ok()?.lookup(pal))
+    } else {
+        None
+    };
     #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
     let picks: Option<Vec<u8>> = None;
     let find = |c: &Color, hint| if N == 3 { nearest.find_opaque(c, hint) } else { nearest.find(c, hint) };
@@ -151,7 +185,11 @@ fn diffuse<const N: usize>(pixels: &[RGBA], w: usize, pal: &[Color], nearest: &N
                     let mut want: Color = std::array::from_fn(|ch| c[ch] + e[ch % N].clamp(-MAX_ERROR, MAX_ERROR));
                     want[0] = want[0].clamp(0.0, top);
                     want[3] = want[3].clamp(0.0, top);
-                    (want, find(&want, hint))
+                    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+                    let pick = neighbors.as_ref().and_then(|pairs| bounded_pick(pairs[maps.histogram_ids[k] as usize], &c, &want, pal));
+                    #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+                    let pick = None;
+                    (want, pick.unwrap_or_else(|| find(&want, hint)))
                 };
                 hint = Some(j);
                 band[k - offset] = j;

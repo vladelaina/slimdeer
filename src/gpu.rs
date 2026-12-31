@@ -45,6 +45,7 @@ struct Engine {
     vertical: Kernel,
     maps: Kernel,
     assign: Kernel,
+    opaque: Option<opaque::Kernels>,
     tables: Arc<Tables>,
     assignments: assign::Pool,
     scratch: Option<Scratch>,
@@ -191,7 +192,7 @@ macro_rules! dispatch {
         let kernel = &$kernel;
         let (global, local): (usize,usize) = ($size, $block);
         let mut index = 0;
-        // SAFETY: arguments match ssim.cl (cl_mem handles and i32 scalars).
+        // SAFETY: arguments match the OpenCL kernels (cl_mem handles and 32-bit scalars).
         // All buffers live through enqueue, and the in-order queue retains
         // them for the duration of the commands. One work dimension.
         unsafe {
@@ -254,6 +255,7 @@ impl Engine {
             vertical: Kernel::create(program, "vertical")?,
             maps: Kernel::create(program, "maps")?,
             assign: Kernel::create(program, "assign_colors")?,
+            opaque: opaque::Kernels::new(program).ok(),
         })
     }
 
@@ -417,4 +419,6 @@ impl<T> Drop for Upload<T> {
 }
 
 mod assign;
+mod opaque;
 pub(super) use assign::Assignments;
+pub(crate) use opaque::Source;

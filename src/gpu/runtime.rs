@@ -43,7 +43,9 @@ impl Runtime {
         // Compile only one program on the normal path. Some drivers limit
         // the kernel's work group size more strictly than the device limit.
         let build = |opts: &str| -> Result<_, Error> {
-            let program = super::cache::build(&context, &device, opts)?;
+            // Optional palette kernels must not disable GPU scoring on a
+            // driver that can compile only the original program.
+            let program = super::cache::build(&context, &device, &format!("{opts} -DOPAQUE_MAPS")).or_else(|_| super::cache::build(&context, &device, opts))?;
             let convert = Kernel::create(&program, "convert_level")?;
             Ok((program, convert))
         };

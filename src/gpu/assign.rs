@@ -10,6 +10,7 @@ use std::{ptr, sync::Mutex};
 pub(crate) struct Assignments {
     lane: &'static Mutex<Engine>,
     count: usize,
+    neighbors: Option<Buffer<u32>>,
     buffers: Option<Buffers>,
 }
 
@@ -73,7 +74,39 @@ impl Assignments {
         unsafe {
             queue.enqueue_write_buffer(&mut buffers.entries, CL_BLOCKING, 0, data.as_flattened(), &[])?;
         }
-        Ok(Self { lane, buffers: Some(buffers), count: data.len() })
+        Ok(Self { lane, neighbors: None, buffers: Some(buffers), count: data.len() })
+    }
+
+    pub(super) fn entries(&self, count: usize) -> &Buffer<f32> {
+        assert_eq!(self.count, count);
+        &self.buffers.as_ref().expect("live assignments").entries
+    }
+
+    /// The two closest palette indices and conservative squared radii for
+    /// each source color. Only remapping uses the larger readback.
+    pub(crate) fn neighbors(&mut self, palette: &[crate::color::Color]) -> Result<Vec<[u32; 2]>, Error> {
+        assert!((3..=256).contains(&palette.len()));
+        let engine = self.lane.lock().map_err(|_| "GPU queue unavailable")?;
+        let kernel = &engine.opaque.as_ref().ok_or("GPU neighbors unavailable")?.closest;
+        let q = &engine.queue;
+        let data: Vec<_> = palette.iter().map(opaque_color).collect();
+        let b = self.buffers.as_mut().expect("live assignments");
+        let n = self.count;
+        if self.neighbors.is_none() {
+            self.neighbors = Some(alloc(&engine.context, 2 * n)?);
+        }
+        let output = self.neighbors.as_ref().unwrap();
+        let mut results = vec![[0u32; 2]; n];
+        // SAFETY: at most 256 float4 centers and one uint2 per active
+        // histogram entry. Both transfers block before returning.
+        unsafe {
+            q.enqueue_write_buffer(&mut b.centers, CL_BLOCKING, 0, data.as_flattened(), &[])?;
+        }
+        dispatch!(q, kernel, n.next_multiple_of(BLOCK), BLOCK, b.entries.get(), b.centers.get(), output.get(), n as i32, palette.len() as i32);
+        unsafe {
+            q.enqueue_read_buffer(output, CL_BLOCKING, 0, results.as_flattened_mut(), &[])?;
+        }
+        Ok(results)
     }
 
     pub(crate) fn lookup(&mut self, centers: &[crate::color::Color]) -> Option<Vec<u8>> {

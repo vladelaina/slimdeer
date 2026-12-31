@@ -55,7 +55,7 @@ pub const PREVIEW_PIXELS: usize = 350_000;
 /// the search's file.
 const EXACT_SLACK: f64 = 0.15;
 
-/// Device for SSIMULACRA2 and large opaque k-means assignments. Codecs use the CPU.
+/// Device for SSIMULACRA2 and opaque palette searches. Codecs use the CPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Device {
     #[default]

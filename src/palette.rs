@@ -50,6 +50,14 @@ impl Quantizer {
         let mut palette = build(pixels, None, colors as usize, self.rounds, prepared, device)?;
         if let Some(gain) = self.feedback {
             let indices = crate::remap::remap(pixels, w, h, &palette, 0.0, prepared.map(|p| &p.maps));
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            if gain == 1.0 && device == Device::Gpu {
+                if let Some(cache) = prepared {
+                    if let Some(entries) = cache.feedback(&indices, &palette) {
+                        return Ok(palette_colors(cache.refine(entries, true, colors as usize, self.rounds, device)?));
+                    }
+                }
+            }
             let mut map = vec![0; pixels.len()];
             par::fill(&mut map, 8192, |start, chunk| {
                 for ((dst, p), &i) in chunk.iter_mut().zip(&pixels[start..]).zip(&indices[start..]) {

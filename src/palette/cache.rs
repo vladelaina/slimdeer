@@ -1,5 +1,5 @@
 //! Immutable data shared by the palette searches of one small opaque image.
-//! The only lazy data is a per-channel sort order, built without nested Rayon work.
+//! A per-channel sort order and optional GPU scratch buffers are reused across passes.
 use super::{
     cuts::Cuts,
     histogram::{convert_counts, entries, histogram, pixel_ids, sort_counts},
@@ -7,7 +7,11 @@ use super::{
 };
 use crate::{codec::Error, par, remap, Device, RGBA};
 
+const EXACT_COUNT: usize = (1 << f32::MANTISSA_DIGITS) / u8::MAX as usize;
+
 pub(crate) struct Prepared {
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    source: Option<std::sync::Mutex<crate::gpu::Source>>,
     pub maps: remap::Prepared,
     pub entries: Vec<Entry>,
     pub samples: Vec<Color>,
@@ -34,6 +38,21 @@ impl Prepared {
 
     pub fn new(pixels: &[RGBA], w: usize, h: usize, use_wu: bool, device: Device) -> Result<Self, Error> {
         debug_assert!(pixels.len() <= Self::MAX_PIXELS && pixels.iter().all(|p| p.a == 255));
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        if device == Device::Gpu && pixels.len() >= crate::gpu::Source::MIN_PIXELS {
+            if let Ok(grid) = crate::gpu::Source::histogram(pixels, MAX_ENTRIES) {
+                let entries = convert_counts(&grid.counts);
+                if let Some(maps) = remap::Prepared::indexed(w, h, &entries, grid.ids, &grid.source) {
+                    let mut prepared = Self::finish(maps, entries, use_wu, device)?;
+                    // On preview-sized grids the round trip for each
+                    // feedback pass costs as much as counting on the host.
+                    if pixels.len() > crate::PREVIEW_PIXELS {
+                        prepared.source = Some(std::sync::Mutex::new(grid.source));
+                    }
+                    return Ok(prepared);
+                }
+            }
+        }
         let (mut maps, mut counts) = par::join(|| remap::Prepared::new(pixels, w, h), || histogram(pixels, None));
         let (entries, ids) = if counts.len() <= MAX_ENTRIES {
             sort_counts(&mut counts);
@@ -48,8 +67,12 @@ impl Prepared {
             // Optional acceleration. Keep using CPU search on allocation failure.
             maps.lookup = crate::gpu::Assignments::new(&entries).ok().map(std::sync::Mutex::new);
         }
+        Self::finish(maps, entries, use_wu, device)
+    }
+
+    fn finish(maps: remap::Prepared, entries: Vec<Entry>, use_wu: bool, device: Device) -> Result<Self, Error> {
         let samples = if use_wu {
-            let indices: Vec<_> = online::sample_indices(pixels.len()).collect();
+            let indices: Vec<_> = online::sample_indices(maps.src.len()).collect();
             let mut colors = vec![[0.; super::DIM]; indices.len()];
             par::fill(&mut colors, 4096, |start, part| {
                 for (dst, &i) in part.iter_mut().zip(&indices[start..]) {
@@ -69,7 +92,16 @@ impl Prepared {
         } else {
             None
         };
-        Ok(Self { maps, entries, samples, cuts, plain, orders: Default::default() })
+        Ok(Self {
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            source: None,
+            maps,
+            entries,
+            samples,
+            cuts,
+            plain,
+            orders: Default::default(),
+        })
     }
 
     pub(super) fn centers(&self, weights: Option<&[u8]>, colors: usize, rounds: usize, device: Device) -> Result<Vec<Color>, Error> {
@@ -88,15 +120,31 @@ impl Prepared {
             kmeans(&entries, &mut centers, 0, rounds, None, device)?;
             return Ok(centers);
         }
-        let mut entries = match weights {
+        let entries = match weights {
             None => self.entries.clone(),
             Some(weights) => self.weighted_entries(weights),
         };
+        // Removing a zero-weight entry would invalidate the cached permutation.
+        let same_order = weights.is_some() && self.has_ids() && entries.len() == self.entries.len();
+        self.refine(entries, same_order, colors, rounds, device)
+    }
+
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub(super) fn feedback(&self, indices: &[u8], palette: &[RGBA]) -> Option<Vec<Entry>> {
+        let totals = self.source.as_ref()?.lock().ok()?.weights(indices, palette).ok()?;
+        // All addends are positive integers. The host's run and bin sums
+        // are exact when every intermediate fits the f32 integer range.
+        // Check the actual totals so large flat backgrounds can qualify.
+        if totals.iter().any(|&w| w > 1 << f32::MANTISSA_DIGITS) {
+            return None;
+        }
+        Some(self.entries.iter().zip(totals).map(|(&(color, _), w)| (color, w as f32)).collect())
+    }
+
+    pub(super) fn refine(&self, mut entries: Vec<Entry>, same_order: bool, colors: usize, rounds: usize, device: Device) -> Result<Vec<Color>, Error> {
         if entries.len() <= colors {
             return Ok(entries.into_iter().map(|e| e.0).collect());
         }
-        // Removing a zero-weight entry would invalidate the cached permutation.
-        let same_order = weights.is_some() && self.has_ids() && entries.len() == self.entries.len();
         let mut centers = super::median::cut(&mut entries, colors, None, same_order.then_some(&self.orders));
         kmeans(&entries, &mut centers, 0, rounds, None, device)?;
         Ok(centers)
@@ -107,7 +155,6 @@ impl Prepared {
     fn weighted_entries(&self, weights: &[u8]) -> Vec<Entry> {
         // If even maximum weights sum exactly in f32, one integer add
         // per pixel gives the same result regardless of run boundaries.
-        const EXACT_COUNT: usize = (1 << f32::MANTISSA_DIGITS) / u8::MAX as usize;
         let positive = !weights.contains(&0);
         if positive && self.entries.iter().all(|&(_, count)| count <= EXACT_COUNT as f32) {
             let mut totals = vec![0u32; self.entries.len()];
@@ -183,6 +230,41 @@ mod tests {
                 assert!(indices(&cpu) == indices(&gpu));
             }
         }
+    }
+
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    #[test]
+    #[ignore = "requires an OpenCL GPU"]
+    fn gpu_feedback_matches_weighted_runs_and_defers_inexact_sums() {
+        // More than 2^16 distinct colors, including the extreme RGB keys.
+        // The black region can exceed the exact f32 range at high weights.
+        let (w, h) = (769, 469);
+        let pixels: Vec<_> = (0..w * h)
+            .map(|i| {
+                let key = if i < 100_000 { 0 } else { 0xffffff - (i - 100_000) / 3 };
+                RGBA::new((key >> 16) as u8, (key >> 8) as u8, key as u8, 255)
+            })
+            .collect();
+        let cpu = Prepared::new(&pixels, w, h, true, Device::Cpu).unwrap();
+        let gpu = Prepared::new(&pixels, w, h, true, Device::Gpu).unwrap();
+        assert!(gpu.source.is_some());
+        assert!(cpu.entries == gpu.entries && cpu.samples == gpu.samples);
+        assert!(cpu.maps.histogram_ids == gpu.maps.histogram_ids);
+        let palette = [pixels[0], pixels[100_000]];
+        for period in [7, 3] {
+            let indices: Vec<_> = (0..pixels.len()).map(|i| u8::from(i % period == 0)).collect();
+            let weights: Vec<_> = pixels
+                .iter()
+                .zip(&indices)
+                .map(|(p, &i)| {
+                    let q = palette[i as usize];
+                    p.r.abs_diff(q.r).max(p.g.abs_diff(q.g)).max(p.b.abs_diff(q.b)).saturating_add(32)
+                })
+                .collect();
+            assert!(gpu.feedback(&indices, &palette).unwrap() == cpu.weighted_entries(&weights));
+        }
+        assert!(gpu.feedback(&vec![1; pixels.len()], &palette).is_none());
+        assert_eq!(SEARCH.palette(&pixels, w, h, 31, Some(&cpu), Device::Cpu).unwrap(), SEARCH.palette(&pixels, w, h, 31, Some(&gpu), Device::Gpu).unwrap());
     }
 
     #[test]
