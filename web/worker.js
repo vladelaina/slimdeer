@@ -14,10 +14,9 @@ const SELF_TEST = Uint8Array.from(atob(
   "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAACD0lEQVR42g3LoQFEEQAAUCMYwQhGMIIRjGAE7SJNpIk0kSbSRJpIE91//QEAHgQXgY3BImBQ0BmoHBQBkgLRAh+Ay8A0oCeQB/wAgA/Ci+DGcBE4KOwMVg6LgEnBaKEP0GVoGtQTygO/gB5EF6GN0SJoUNQZqhwVgZJC0SIfkMvINKQnkgd9AT+IL8Ib40XwoLgzXDkuAieFo8U+YJexaVhPLA/+AnmQXEQ2JouQQUlnpHJSBEmKREt8IC4T04ieRB7yBfogvYhuTBehg9LOaOW0CJoUjZb6QF2mplE9qTz0C+xBdhHbmC3CBmWdscpZESwpFi3zgbnMTGN6MnnYF/iD/CK+MV+ED8o745XzInhSPFruA3eZm8b15PLwL4gHxUViY7GIGFR0JioXRYikRLTCB+GyME3oKeQRX1APqovUxmoRNajqTFWuilBJqWiVD8plZZrSU8mjvmAftBfZje0idlDbma3cFmGTstFaH6zL1jSrp5XHfiE8GC4KG4dFwqChs1B5KCIkFaINPgSXg2lBzyBP+EJ+MF+UN86L5EFzZ7nyXEROKkebfcguZ9Oynlme/IX2YLuobdwWaYO2zlrlrYiWVIu2+dBcbqY1PZs87QvzwXnR3HguMgednc3KZxEzqRnt9GG6PE2bek555hfOg+eis/FZ5Ax6OjuVnyJOUifa48Nx+Zh29DzynN8f4RqzEK8Frl4AAAAASUVORK5CYII="
 ), (c) => c.charCodeAt(0));
 
-// Large images peak at about 80 bytes a pixel, 87 with transparency (above 8 MP slimdeer keeps a lean
-// reference: LEAN_PIXELS in src/search.rs), in either build, and wasm32 has 4 GB. Running out of
-// memory would hang the threaded build, so the limit leaves room: 40 MP peaks at about 3.5 GB.
-const MAX_PIXELS = 40e6;
+// The scoring library checks the padded canvas. Large stills are scored
+// in overlapping strips to bound intermediate memory on wasm32.
+const MAX_SCORING_PIXELS = 16384 * 16384;
 // An animation's frames together peak at about 65 bytes a pixel (36 frames of 1000 × 640, 23 MP:
 // 1.5 GB), so it gets the same limit over all its frames, less some room.
 const MAX_ANIMATION_PIXELS = 30e6;
@@ -72,10 +71,10 @@ async function single(data) {
     const ihdr = jpeg ? null : new DataView(input.buffer, 16, 8);
     const [width, height] = jpeg ? jpegSize(input) : [ihdr.getUint32(0), ihdr.getUint32(4)];
     const pixels = width * height, count = jpeg ? 1 : frames(input);
-    if (pixels > MAX_PIXELS) {
+    if (Math.max(width, 8) * Math.max(height, 8) > MAX_SCORING_PIXELS) {
       // in pixels as well as megapixels: a well-compressed screenshot can be a few MB and still too big
       const size = `${width} × ${height} pixels (${(pixels / 1e6).toFixed(1)} MP)`;
-      throw new Error(`too large for the browser version: ${size}, at most ${MAX_PIXELS / 1e6} MP; use the command line`);
+      throw new Error(`too large for the quality scorer: ${size}, at most ${MAX_SCORING_PIXELS} pixels`);
     }
     if (count > 1 && pixels * count > MAX_ANIMATION_PIXELS) {
       const size = `${count} frames of ${width} × ${height} (${((pixels * count) / 1e6).toFixed(1)} MP)`;

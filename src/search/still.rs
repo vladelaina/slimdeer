@@ -10,6 +10,7 @@ use crate::codec::encode_palette;
 pub(super) struct SourceCache {
     reference: Option<Scorer>,
     prepared: Option<std::sync::Arc<crate::palette::Prepared>>,
+    maps: Option<std::sync::Arc<crate::remap::Prepared>>,
     palettes: std::collections::HashMap<(u32, super::Source), Vec<crate::RGBA>>,
 }
 
@@ -17,6 +18,7 @@ impl SourceCache {
     pub(super) fn swap(&mut self, search: &mut Search<'_>) {
         std::mem::swap(&mut self.reference, &mut search.reference);
         std::mem::swap(&mut self.prepared, &mut search.prepared);
+        std::mem::swap(&mut self.maps, &mut search.maps);
         std::mem::swap(&mut self.palettes, &mut search.palettes);
     }
 }

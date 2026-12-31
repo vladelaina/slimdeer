@@ -8,11 +8,15 @@ type Key = (u32, Variant);
 
 impl Search<'_> {
     pub(super) fn ensure_prepared(&mut self) -> Result<(), BoxError> {
-        if self.prepared.is_some() || !self.opaque || self.timing.is_some() || self.pixels.len() > palette::Prepared::MAX_PIXELS {
+        if self.prepared.is_some() || self.maps.is_some() || self.timing.is_some() || self.pixels.len() > 4 * par::WORKING_PIXELS {
             return Ok(());
         }
         let start = self.tick();
-        self.prepared = Some(Arc::new(palette::Prepared::new(self.pixels, self.w, self.h, self.use_wu, self.device)?));
+        if self.opaque && self.pixels.len() <= palette::Prepared::MAX_PIXELS {
+            self.prepared = Some(Arc::new(palette::Prepared::new(self.pixels, self.w, self.h, self.use_wu, self.device)?));
+        } else {
+            self.maps = Some(Arc::new(crate::remap::Prepared::new(self.pixels, self.w, self.h)));
+        }
         self.profile.quantize += self.tick() - start;
         Ok(())
     }
@@ -95,6 +99,7 @@ impl Search<'_> {
             let mut part = Search::empty(self.pixels, self.w, self.h, None, self.clock, self.use_wu, self.device);
             part.reference = self.reference.clone();
             part.prepared = self.prepared.clone();
+            part.maps = self.maps.clone();
             let palette_key = (group[0].0, group[0].1.source);
             if let Some(palette) = self.palettes.get(&palette_key) {
                 part.palettes.insert(palette_key, palette.clone());

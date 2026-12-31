@@ -52,7 +52,7 @@ mimalloc = { version = "0.1.52", default-features = false, optional = true }
 opencl3 = { version = "0.12.4", optional = true }
 
 [workspace]
-members = [".", "web/wasm", "tools/quantlab", "tools/webplab", "tools/aviflab", "vendor/mozjpeg", "vendor/libaom"]
+members = [".", "web/wasm", "tools/desktop", "tools/quantlab", "tools/webplab", "tools/aviflab", "vendor/mozjpeg", "vendor/libaom"]
 default-members = ["."]
 resolver = "2"
 

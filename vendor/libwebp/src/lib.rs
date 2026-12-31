@@ -102,6 +102,8 @@ extern "C" {
     fn slimdeer_webp_source_new(rgba: *const u8, width: c_int, height: c_int, sharp_yuv: c_int, error: *mut c_int) -> *mut c_void;
     fn slimdeer_webp_filter_pair(source: *const c_void, options: *const Options, files: *mut *mut u8, sizes: *mut usize) -> c_int;
     fn slimdeer_webp_source_encode(source: *const c_void, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
+    fn slimdeer_alpha_filters(source: *const c_void, filtering: c_int, effort: c_int) -> u32;
+    fn slimdeer_alpha_trial(source: *const c_void, filter: c_int, effort: c_int, out: *mut *mut u8) -> usize;
     fn slimdeer_webp_source_free(source: *mut c_void);
     fn slimdeer_webp_encode(rgba: *const u8, width: c_int, height: c_int, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
     fn slimdeer_webp_still_size(data: *const u8, size: usize, width: *mut c_int, height: *mut c_int) -> c_int;
@@ -147,6 +149,24 @@ impl Source {
             return Err(Error(encode_error(error)));
         }
         Ok(Source { picture, sharp_yuv })
+    }
+
+    /// Lossless ALPH prediction filters in libwebp's trial order.
+    pub fn alpha_filters(&self, filtering: u8, effort: u8) -> Vec<u8> {
+        // SAFETY: self owns the immutable picture. Source::new warmed up DSP.
+        let mask = unsafe { slimdeer_alpha_filters(self.picture, filtering.into(), effort.into()) };
+        (0..4).filter(|i| mask & (1 << i) != 0).collect()
+    }
+
+    /// Encode one ALPH payload, without the RIFF chunk header or padding.
+    pub fn alpha_trial(&self, filter: u8, effort: u8) -> Option<Vec<u8>> {
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the filter reads a live picture and owns its temporary
+        // buffers. A successful call transfers a WebPFree-compatible buffer.
+        unsafe {
+            let size = slimdeer_alpha_trial(self.picture, filter.into(), effort.into(), &mut out);
+            take(out, size, 1).ok()
+        }
     }
 
     /// Automatic and default filtering for the same opaque YUV source.
@@ -332,20 +352,38 @@ pub fn decode(webp: &[u8]) -> Result<Decoded, Error> {
     decode_any(webp)
 }
 
+/// Borrow libwebp's native RGBA output for a single operation such as
+/// scoring. Avoid a second full-resolution buffer when no pixels escape.
+pub fn with_decoded_rgba<T>(webp: &[u8], use_pixels: impl FnOnce(&[u8], usize, usize) -> T) -> Result<T, Error> {
+    warm_up();
+    with_decoded_pixels(webp, use_pixels)
+}
+
 fn decode_any(webp: &[u8]) -> Result<Decoded, Error> {
-    let (mut width, mut height) = (0, 0);
-    // SAFETY: libwebp reads `webp.len()` bytes; the result is width * height * 4 bytes of its
-    // allocation, copied and then freed with its own free.
-    unsafe {
-        let pixels = slimdeer_webp_decode(webp.as_ptr(), webp.len(), &mut width, &mut height);
-        if pixels.is_null() {
-            return Err(Error("not a WebP file libwebp can decode".into()));
+    with_decoded_pixels(webp, |rgba, width, height| Decoded { rgba: rgba.to_vec(), width, height })
+}
+
+// warm_up() itself uses decode_any, so this helper must not call warm_up.
+fn with_decoded_pixels<T>(webp: &[u8], use_pixels: impl FnOnce(&[u8], usize, usize) -> T) -> Result<T, Error> {
+    struct Pixels(*mut u8);
+    impl Drop for Pixels {
+        fn drop(&mut self) {
+            // SAFETY: the only owner of a non-null WebPDecodeRGBA allocation.
+            unsafe { slimdeer_webp_free(self.0.cast()) }
         }
-        let (width, height) = (width as usize, height as usize);
-        let rgba = std::slice::from_raw_parts(pixels, width * height * 4).to_vec();
-        slimdeer_webp_free(pixels.cast());
-        Ok(Decoded { rgba, width, height })
     }
+    let (mut width, mut height) = (0, 0);
+    // SAFETY: libwebp reads the input slice and writes two local integers.
+    let pixels = unsafe { slimdeer_webp_decode(webp.as_ptr(), webp.len(), &mut width, &mut height) };
+    if pixels.is_null() {
+        return Err(Error("not a WebP file libwebp can decode".into()));
+    }
+    let pixels = Pixels(pixels);
+    let (width, height) = (width as usize, height as usize);
+    // SAFETY: the tightly packed buffer lives through use_pixels and is
+    // released even if the callback returns an error or unwinds.
+    let rgba = unsafe { std::slice::from_raw_parts(pixels.0, width * height * 4) };
+    Ok(use_pixels(rgba, width, height))
 }
 
 #[cfg(test)]

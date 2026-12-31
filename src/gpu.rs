@@ -25,6 +25,7 @@ use crate::codec::Error;
 
 const BLOCK: usize = 128;
 const TILE: usize = 16;
+const STREAM_CHANNELS_ABOVE: usize = 8_000_000;
 
 mod cache;
 mod runtime;
@@ -55,6 +56,7 @@ struct Engine {
 // buffers hold at most the current level, even for translucent images.
 struct Scratch {
     capacity: usize,
+    channels: usize,
     pixels: Buffer<u8>,
     palette: Buffer<u8>,
     linear: [Buffer<f32>; 2],
@@ -75,27 +77,31 @@ fn alloc<T>(ctx: &Context, len: usize) -> Result<Buffer<T>, Error> {
 }
 
 impl Planes {
-    fn new(ctx: &Context, n: usize, reference: bool) -> Result<Self, Error> {
-        Ok(Self { xyb: alloc(ctx, 3 * n)?, blur: alloc(ctx, if reference { 6 * n } else { 9 * n })? })
+    fn new(ctx: &Context, n: usize, blur_planes: usize) -> Result<Self, Error> {
+        Ok(Self { xyb: alloc(ctx, 3 * n)?, blur: alloc(ctx, blur_planes * n)? })
     }
 }
 
 impl Scratch {
     fn new(ctx: &Context, n: usize) -> Result<Self, Error> {
+        // Stream one XYB channel at a time on large images. This saves 48
+        // bytes/pixel across tmp and candidate without changing any sums.
+        let channels = if n > STREAM_CHANNELS_ABOVE { 1 } else { 3 };
         // Give small odd-width images room for aligned rows. Keep the
         // original allocation for large images or on allocation failure.
         let extra = if n <= crate::par::WORKING_PIXELS { n.div_ceil(96) } else { 0 };
-        let (tmp, tmp_capacity) = match alloc(ctx, 9 * (n + extra)) {
+        let (tmp, tmp_capacity) = match alloc(ctx, 3 * channels * (n + extra)) {
             Ok(buffer) => (buffer, n + extra),
-            Err(_) if extra > 0 => (alloc(ctx, 9 * n)?, n),
+            Err(_) if extra > 0 => (alloc(ctx, 3 * channels * n)?, n),
             Err(error) => return Err(error),
         };
         Ok(Self {
             capacity: n,
+            channels,
             pixels: alloc(ctx, 4 * n)?,
             palette: alloc(ctx, 4 * 256)?,
             linear: [alloc(ctx, 4 * n)?, alloc(ctx, 4 * n.div_ceil(2))?],
-            candidate: Planes::new(ctx, n, false)?,
+            candidate: Planes::new(ctx, n, 3 * channels)?,
             tmp,
             tmp_capacity,
             sums: alloc(ctx, 6 * 3 * 6 * groups(n))?,
@@ -127,15 +133,25 @@ impl Reference {
         let (w, h) = (width.max(8), height.max(8));
         // All kernel indices, including the nine contiguous blur planes, fit i32.
         let n = w.checked_mul(h).filter(|&n| n <= (i32::MAX as usize) / 9).ok_or("image too large for GPU scoring")?;
-        let lane = runtime()?.score(n);
+        let rt = runtime()?;
+        // Avoid allocating an entire device's worth of buffers before
+        // falling back to CPU. Large scratch uses 64 bytes per pixel plus
+        // about 48 per reference pyramid (two backgrounds for transparency).
+        let bytes_per_pixel = if opaque { 112 } else { 160 };
+        if n > STREAM_CHANNELS_ABOVE && rt.global_bytes != 0 && n as u64 * bytes_per_pixel > rt.global_bytes / 8 * 7 {
+            return Err("insufficient GPU memory for full-resolution scoring".into());
+        }
+        let lane = rt.score(n);
+        // Drop the lock before the reference, including on allocation errors,
+        // so Drop can reclaim a large scratch allocation on partial failure.
+        let mut reference = Self { lane, width, height, stacks: Vec::new() };
         let mut engine = lane.lock().map_err(|_| "GPU queue unavailable")?;
-        let mut stacks = Vec::new();
         engine.upload(n, bytes, None)?;
         for bg in 0..if opaque { 1 } else { 2 } {
             let (mut sw, mut sh) = (w, h);
             let mut levels = Vec::new();
             loop {
-                let source = Planes::new(&engine.context, sw * sh, true)?;
+                let source = Planes::new(&engine.context, sw * sh, 6)?;
                 levels.push(Level { w: sw, h: sh, source });
                 // The scale gate uses the dimensions *before* downsampling.
                 if levels.len() == 6 || sw.min(sh) < 8 {
@@ -144,9 +160,9 @@ impl Reference {
                 (sw, sh) = (sw.div_ceil(2), sh.div_ceil(2));
             }
             engine.pyramid(&levels, width, height, bg, true, false)?;
-            stacks.push(levels);
+            reference.stacks.push(levels);
         }
-        Ok(Self { lane, width, height, stacks })
+        Ok(reference)
     }
 
     pub(super) fn compare(&self, bytes: &[u8], opaque: bool, palette: Option<&[u8]>) -> Result<f64, Error> {
@@ -294,7 +310,7 @@ impl Engine {
             let (w, h) = (level.w as i32, level.h as i32);
             let n = level.w * level.h;
             let p = if reference { &level.source } else { &s.candidate };
-            let planes = if reference { 6 } else { 9 };
+            let planes = s.channels * if reference { 2 } else { 3 };
             let input = if i == 0 { bg } else { -1 };
             let (global, local) =
                 if self.tiled { (level.w.next_multiple_of(TILE) * level.h.next_multiple_of(TILE), TILE * TILE) } else { (n.next_multiple_of(BLOCK), BLOCK) };
@@ -318,49 +334,58 @@ impl Engine {
                 ph,
                 input
             );
-            dispatch!(
-                self.queue,
-                self.horizontal,
-                (planes * level.h).next_multiple_of(64),
-                64,
-                p.xyb.get(),
-                level.source.xyb.get(),
-                s.tmp.get(),
-                self.tables.coefficients.get(),
-                w,
-                h,
-                planes as i32,
-                stride
-            );
-            dispatch!(
-                self.queue,
-                self.vertical,
-                (planes * level.w).next_multiple_of(64),
-                64,
-                s.tmp.get(),
-                p.blur.get(),
-                self.tables.coefficients.get(),
-                w,
-                h,
-                planes as i32,
-                stride
-            );
-            if !reference {
+            // Reference planes always keep the same layout, even if another
+            // job on this lane has replaced the scratch buffers since upload.
+            for first in (0..3).step_by(s.channels) {
                 dispatch!(
                     self.queue,
-                    self.maps,
-                    groups(n) * 3 * BLOCK,
-                    BLOCK,
-                    level.source.xyb.get(),
-                    level.source.blur.get(),
+                    self.horizontal,
+                    (planes * level.h).next_multiple_of(64),
+                    64,
                     p.xyb.get(),
-                    p.blur.get(),
-                    s.sums.get(),
+                    level.source.xyb.get(),
+                    s.tmp.get(),
+                    self.tables.coefficients.get(),
                     w,
                     h,
-                    offset as i32
+                    planes as i32,
+                    stride,
+                    first as i32,
+                    s.channels as i32
                 );
-                offset += groups(n) * 3;
+                dispatch!(
+                    self.queue,
+                    self.vertical,
+                    (planes * level.w).next_multiple_of(64),
+                    64,
+                    s.tmp.get(),
+                    p.blur.get(),
+                    self.tables.coefficients.get(),
+                    w,
+                    h,
+                    planes as i32,
+                    stride,
+                    if reference && s.channels == 1 { first as i32 } else { -1i32 }
+                );
+                if !reference {
+                    dispatch!(
+                        self.queue,
+                        self.maps,
+                        groups(n) * s.channels * BLOCK,
+                        BLOCK,
+                        level.source.xyb.get(),
+                        level.source.blur.get(),
+                        p.xyb.get(),
+                        p.blur.get(),
+                        s.sums.get(),
+                        w,
+                        h,
+                        offset as i32,
+                        first as i32,
+                        s.channels as i32
+                    );
+                    offset += groups(n) * s.channels;
+                }
             }
             (pw, ph) = (w, h);
         }

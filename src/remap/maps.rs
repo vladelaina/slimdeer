@@ -3,8 +3,9 @@ use super::{distance, par, to_color, Color, ALPHA_STEP, BAND, DIM, FADE_FROM, RG
 use std::collections::HashMap;
 
 /// Source-only maps used both by the feedback pass and by every dither level.
-/// The caller only retains them for small still images.
+/// The caller caps the number of pixels eligible for reuse.
 pub(crate) struct Prepared {
+    pub(super) opaque: bool,
     pub(crate) src: Vec<Color>,
     // Unmerged position in the global histogram, shared with feedback weights.
     pub(crate) histogram_ids: Vec<u32>,
@@ -86,7 +87,9 @@ impl Band {
 
 impl Prepared {
     pub fn new(pixels: &[RGBA], w: usize, h: usize) -> Self {
-        Self::prepare(pixels, w, h, true).with_bands(pixels, w)
+        let mut maps = Self::prepare(pixels, w, h, true);
+        maps.opaque = pixels.iter().all(|p| p.a == 255);
+        maps.with_bands(pixels, w)
     }
 
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -108,7 +111,7 @@ impl Prepared {
             },
         );
         let (lookup, contrast, smooth) = device?;
-        Some(Self { src, histogram_ids: ids, lookup: Some(std::sync::Mutex::new(lookup)), contrast, smooth, dithered: vec![true; w * h], bands })
+        Some(Self { opaque: true, src, histogram_ids: ids, lookup: Some(std::sync::Mutex::new(lookup)), contrast, smooth, dithered: vec![true; w * h], bands })
     }
 
     fn with_bands(mut self, pixels: &[RGBA], w: usize) -> Self {
@@ -144,6 +147,8 @@ impl Prepared {
         let smooth = smooth_map(&contrast, w, h);
         let dithered = if may_dither || smooth.contains(&true) { ditherable(pixels, w, h) } else { Vec::new() };
         Self {
+            // Single-use maps always diffuse over both backgrounds.
+            opaque: false,
             src,
             contrast,
             smooth,
@@ -313,6 +318,39 @@ mod tests {
         assert_eq!(band.colors, 3);
         assert!(Band::compact(&[RGBA::new(0, 0, 0, 0)]).is_none());
         assert!(Band::compact(&vec![black; 70_001]).is_none());
+    }
+
+    #[test]
+    fn cached_transparency_keeps_both_backgrounds_for_opaque_and_alpha_palettes() {
+        let (w, h) = (149, 137);
+        let pixels: Vec<_> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let alpha = if x < 10 {
+                    0
+                } else if x > 128 {
+                    255
+                } else {
+                    (2 * x - 10) as u8
+                };
+                RGBA::new(x as u8, y as u8, (x + y) as u8, alpha)
+            })
+            .collect();
+        let maps = Prepared::new(&pixels, w, h);
+        assert!(!maps.opaque);
+        assert!(maps.dithered.contains(&false) && maps.dithered.contains(&true));
+        let mut palette: Vec<_> = pixels.iter().step_by(487).copied().collect();
+        for opaque in [false, true] {
+            if opaque {
+                for p in &mut palette {
+                    p.a = 255;
+                }
+            }
+            for dither in [0., 0.5, 1.] {
+                let run = |maps| super::super::remap(&pixels, w, h, &palette, dither, maps);
+                assert!(run(None) == run(Some(&maps)), "opaque={opaque} dither={dither}");
+            }
+        }
     }
 
     #[test]

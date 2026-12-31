@@ -11,6 +11,14 @@ mod batch;
 #[cfg(feature = "threads")]
 pub use wasm_bindgen_rayon::init_thread_pool;
 
+/// Inspect a compressed header before reserving a full image. The caller
+/// can fall back to the browser when a prefix lacks the required fields.
+#[wasm_bindgen]
+pub fn image_dimensions(header: &[u8]) -> Option<Vec<u32>> {
+    let (width, height) = slimdeer::batch::dimensions(header)?;
+    (width > 0 && height > 0).then(|| vec![width as u32, height as u32])
+}
+
 #[wasm_bindgen]
 pub struct Compressed {
     png: Vec<u8>,

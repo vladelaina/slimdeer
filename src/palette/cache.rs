@@ -264,7 +264,10 @@ mod tests {
             assert!(gpu.feedback(&indices, &palette).unwrap() == cpu.weighted_entries(&weights));
         }
         assert!(gpu.feedback(&vec![1; pixels.len()], &palette).is_none());
-        assert_eq!(SEARCH.palette(&pixels, w, h, 31, Some(&cpu), Device::Cpu).unwrap(), SEARCH.palette(&pixels, w, h, 31, Some(&gpu), Device::Gpu).unwrap());
+        assert_eq!(
+            SEARCH.palette(&pixels, (w, h), 31, Some(&cpu), None, Device::Cpu).unwrap(),
+            SEARCH.palette(&pixels, (w, h), 31, Some(&gpu), None, Device::Gpu).unwrap()
+        );
     }
 
     #[test]
@@ -281,8 +284,8 @@ mod tests {
         assert!(cache.cuts.covers(143));
         for colors in [2, 33, 143, 256] {
             for quantizer in [&PLAIN, &SEARCH] {
-                let fresh = quantizer.palette(&pixels, w, h, colors, None, Device::Cpu).unwrap();
-                assert_eq!(fresh, quantizer.palette(&pixels, w, h, colors, Some(&cache), Device::Cpu).unwrap());
+                let fresh = quantizer.palette(&pixels, (w, h), colors, None, None, Device::Cpu).unwrap();
+                assert_eq!(fresh, quantizer.palette(&pixels, (w, h), colors, Some(&cache), None, Device::Cpu).unwrap());
             }
             assert_eq!(wu_palette(&pixels, colors as usize, None), wu_palette(&pixels, colors as usize, Some(&cache)));
         }

@@ -3,13 +3,15 @@
 
 use std::collections::BTreeMap;
 
-/// Qualities tried per round, their files encoded at once.
+/// Maximum number of qualities requested per round.
 const ROUND: usize = 3;
 /// How far apart a round's qualities are while the target lies to one side of all tried so far.
 const SPREAD: i32 = 4;
 
 /// A file the search tried.
 pub(crate) trait Tried {
+    /// WebP accepts zero, but some encoders start at one.
+    const MIN_QUALITY: u32 = 0;
     fn quality(&self) -> u32;
     fn score(&self) -> f64;
     fn size(&self) -> usize;
@@ -23,8 +25,28 @@ pub(crate) struct Found<T> {
     /// Every file tried, `known` ones too: quality and score (AVIF output's final search aims by them).
     #[cfg_attr(not(feature = "avif"), allow(dead_code))]
     pub scores: Vec<(u32, f64)>,
+    /// Newly scored candidates, excluding known results and unused encodes.
     pub tries: usize,
     pub rounds: usize,
+}
+
+/// Candidates in a round are ordered by quality. After the first hit,
+/// next_round ignores every higher quality, including any later misses.
+/// JPEG/WebP only use the closest miss when there is no hit. AVIF also
+/// needs the full score curve, so it does not use this shortcut.
+#[cfg(any(feature = "jpeg", feature = "webp"))]
+pub(crate) fn until_hit<T: Tried, E>(target: f64, candidates: impl IntoIterator<Item = Result<T, E>>) -> Result<Vec<T>, E> {
+    let mut tried = Vec::with_capacity(ROUND);
+    for candidate in candidates {
+        let candidate = candidate?;
+        debug_assert!(tried.last().is_none_or(|prev: &T| prev.quality() < candidate.quality()));
+        let hit = candidate.score() >= target;
+        tried.push(candidate);
+        if hit {
+            break;
+        }
+    }
+    Ok(tried)
 }
 
 /// The lowest quality whose file scores at least `target`, `encode` making a round's files: around
@@ -64,10 +86,12 @@ pub(crate) fn search_spread<T: Tried, E>(
         if qualities.is_empty() {
             break;
         }
-        for file in encode(&qualities)? {
+        let candidates = encode(&qualities)?;
+        debug_assert!(!candidates.is_empty());
+        (tries, rounds) = (tries + candidates.len(), rounds + 1);
+        for file in candidates {
             tried.insert(file.quality(), file);
         }
-        (tries, rounds) = (tries + qualities.len(), rounds + 1);
     }
     let scores = tried.values().map(|t| (t.quality(), t.score())).collect();
     let hi = tried.values().filter(|t| t.score() >= target).map(|t| t.quality()).min();
@@ -85,7 +109,7 @@ fn next_round<'a, T: Tried + 'a>(tried: impl Iterator<Item = &'a T> + Clone, tar
         return Vec::new();
     }
     let end = |v: &T| (v.quality() as i32, Some(v.score()));
-    let (lo, hi) = (lo.map(end).unwrap_or((-1, None)), hi.map(end).unwrap_or((101, None)));
+    let (lo, hi) = (lo.map(end).unwrap_or((T::MIN_QUALITY as i32 - 1, None)), hi.map(end).unwrap_or((101, None)));
     if hi.0 - lo.0 <= 1 {
         return Vec::new();
     }
@@ -122,4 +146,55 @@ fn round(lo: (i32, Option<f64>), hi: (i32, Option<f64>), target: f64, estimate: 
     };
     let center = (center.round() as i32).clamp(lo.0 + 1 + span / 2, hi.0 - 1 - span / 2);
     (0..n).map(|i| (center + (i - n / 2) * spread) as u32).collect()
+}
+
+#[cfg(all(test, any(feature = "jpeg", feature = "webp")))]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Probe(u32, f64, usize);
+
+    impl Tried for Probe {
+        fn quality(&self) -> u32 {
+            self.0
+        }
+        fn score(&self) -> f64 {
+            self.1
+        }
+        fn size(&self) -> usize {
+            self.2
+        }
+    }
+
+    #[test]
+    fn stopping_at_first_hit_keeps_the_winner_even_with_nonmonotonic_scores() {
+        let mut saved = 0;
+        for seed in 0..1024u32 {
+            let target = (seed % 105) as f64;
+            let probe = |q: u32| {
+                let noise = q.wrapping_mul(2654435761) ^ seed.wrapping_mul(7919);
+                Probe(q, (q as f64 + (noise % 25) as f64 - 12.).clamp(0., 100.), (q + noise % 9) as usize)
+            };
+            let known = if seed % 2 == 0 { vec![probe(70)] } else { vec![] };
+            let limit = if seed % 3 == 0 { 68 } else { usize::MAX };
+            let run = |short| {
+                search(target, limit, 64., 0.6, known.clone(), |qs| {
+                    let seq = qs.iter().map(|&q| Ok::<_, ()>(probe(q)));
+                    if short {
+                        until_hit(target, seq)
+                    } else {
+                        seq.collect()
+                    }
+                })
+                .unwrap()
+            };
+            let (all, pruned) = (run(false), run(true));
+            assert_eq!(all.best.or(all.closest), pruned.best.or(pruned.closest));
+            assert_eq!(all.rounds, pruned.rounds);
+            assert_eq!(pruned.scores.len(), known.len() + pruned.tries);
+            saved += all.tries - pruned.tries;
+        }
+        assert!(saved > 0);
+    }
 }

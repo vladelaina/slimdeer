@@ -117,11 +117,12 @@ float sample_at(global const float *img, global const float *ref, int i, int op)
 }
 
 kernel void horizontal(global const float *img, global const float *ref, global float *tmp,
-                       constant float4 *coeff, int w, int h, int planes, int stride) {
+                       constant float4 *coeff, int w, int h, int planes, int stride,
+                       int first, int channels) {
     int id = get_global_id(0);
     if (id >= planes*h) return;
-    int y = id % h, plane = id / h, op = plane / 3;
-    int start = (plane % 3) * w * h + y;
+    int y = id % h, plane = id / h, op = plane / channels;
+    int start = (first + plane % channels) * w * h + y;
     img += start;
     ref += start;
     tmp += (plane * h + y) * stride;
@@ -189,10 +190,12 @@ kernel void horizontal(global const float *img, global const float *ref, global 
     }
 }
 
-kernel void vertical(global const float *tmp, global float * restrict blur, constant float4 *coeff, int w, int h, int planes, int stride) {
+kernel void vertical(global const float *tmp, global float * restrict blur, constant float4 *coeff, int w, int h, int planes, int stride,
+                     int reference_channel) {
     int id = get_global_id(0);
     if (id >= planes*w) return;
-    int start = (id / w) * w * h + id % w;
+    int plane = reference_channel < 0 ? id / w : (id / w) * 3 + reference_channel;
+    int start = plane * w * h + id % w;
     tmp += (id / w) * stride * h + id % w;
     blur += start;
     float3 k = (float3)(coeff[0].x, coeff[1].x, coeff[2].x);
@@ -242,15 +245,17 @@ kernel void vertical(global const float *tmp, global float * restrict blur, cons
 // Each group contributes L1 and fourth-power sums for one channel. The
 // final normalization and weight walk use fast-ssim2's f64 score on host.
 kernel void maps(global const float *ref, global const float *a, global const float *img,
-                 global const float *b, global double *sums, int w, int h, int offset) {
-    int n = w * h, groups = get_num_groups(0) / 3;
-    int group = get_group_id(0), channel = group / groups, lane = get_local_id(0);
+                 global const float *b, global double *sums, int w, int h, int offset,
+                 int first, int channels) {
+    int n = w * h, groups = get_num_groups(0) / channels;
+    int group = get_group_id(0), channel = first + group / groups, lane = get_local_id(0);
     double3 l1 = 0.0, l4 = 0.0;
     for (int i = (group % groups) * BLOCK + lane; i < n; i += groups * BLOCK) {
         int j = i + channel * n;
-        float u = a[j], v = b[j], dm = u - v;
-        float num = 2.f * (b[j + 6*n] - u*v) + 0.0009f;
-        float den = (a[j + 3*n] - u*u) + (b[j + 3*n] - v*v) + 0.0009f;
+        int k = i + (channel - first) * n;
+        float u = a[j], v = b[k], dm = u - v;
+        float num = 2.f * (b[k + 2*channels*n] - u*v) + 0.0009f;
+        float den = (a[j + 3*n] - u*u) + (b[k + channels*n] - v*v) + 0.0009f;
         float q = fma(-dm, dm, 1.f) * num / den;
         int t = (i % w) * h + i / w + channel * n;
         double edge = (1.0 + (double)fabs(img[t] - v)) / (1.0 + (double)fabs(ref[t] - u)) - 1.0;

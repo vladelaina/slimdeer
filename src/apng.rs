@@ -37,6 +37,9 @@ pub struct Timing {
 
 /// Whether a PNG file is animated: an acTL chunk ahead of the image data.
 pub fn is_animated(png: &[u8]) -> bool {
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
     let mut pos = 8;
     while pos + 8 <= png.len() {
         let kind = &png[pos + 4..pos + 8];

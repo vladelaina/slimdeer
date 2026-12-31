@@ -14,6 +14,9 @@ same bytes for the same input, as slimdeer's PNG output does.
   for lossy encoding, reconstruction, upsampling, color conversion and lossless decoding. Other SIMD backends,
   mux, demux, tools and build files are omitted. The local `src/webp/config.h` documents the
   per-file build configuration.
+- `src/enc/alpha_enc.c` exposes the lossless alpha filter list and each trial
+  separately. The Rust caller can run trials concurrently without encoding a
+  throwaway VP8 frame. It keeps the first shortest unpadded ALPH payload.
 - For opaque paired encodes, `src/enc/filter_enc.c` retains the default filter
   strengths before automatic selection. `webp_enc.c` and `syntax_enc.c` write
   the two headers separately and reuse the completed token partitions.
@@ -39,6 +42,8 @@ same bytes for the same input, as slimdeer's PNG output does.
   threads; `Tuning`, WebPConfig's finer settings). libwebp, built without threads, sets up its
   function tables on first use without a lock, so the first call of any of these runs one encode
   and decode of each kind (`warm_up`) before any could run on several threads.
+  `with_decoded_rgba` lends the decoder's output to a callback for scoring.
+  The allocation is freed when the callback returns or unwinds.
 
 The C library functions libwebp calls (below) are `vendor/clib`'s, which `vendor/mozjpeg` shares.
 

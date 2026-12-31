@@ -233,6 +233,40 @@ static uint32_t GetFilterMap(const uint8_t* alpha, int width, int height,
   return bit_map;
 }
 
+// slimdeer: lossless alpha only. Expose the same trials used below so Rayon
+// can run independent filters without also encoding a disposable VP8 frame.
+uint32_t slimdeer_alpha_filters(const WebPPicture* pic, int filtering,
+                               int effort) {
+  if (!pic->a || pic->a_stride != pic->width || effort < 0 || effort > 6 ||
+      filtering < 0 || filtering > 2) return 0;
+  const int filter = filtering == 0 ? WEBP_FILTER_NONE :
+                     filtering == 1 ? WEBP_FILTER_FAST : WEBP_FILTER_BEST;
+  WebPInitAlphaProcessing();
+  VP8FiltersInit();
+  return GetFilterMap(pic->a, pic->width, pic->height, filter, effort);
+}
+
+size_t slimdeer_alpha_trial(const WebPPicture* pic, int filter, int effort,
+                           uint8_t** out) {
+  FilterTrial trial;
+  uint8_t* tmp = NULL;
+  if (!pic->a || pic->a_stride != pic->width || filter < 0 ||
+      filter >= WEBP_FILTER_LAST || effort < 0 || effort > 6) return 0;
+  if (filter != WEBP_FILTER_NONE) {
+    tmp = (uint8_t*)WebPSafeMalloc(pic->width, pic->height);
+    if (!tmp) return 0;
+  }
+  const int ok = EncodeAlphaInternal(pic->a, pic->width, pic->height,
+      ALPHA_LOSSLESS_COMPRESSION, filter, 0, effort, tmp, &trial);
+  WebPSafeFree(tmp);
+  if (!ok) {
+    VP8BitWriterWipeOut(&trial.bw);
+    return 0;
+  }
+  *out = VP8BitWriterBuf(&trial.bw);
+  return trial.score;
+}
+
 static void InitFilterTrial(FilterTrial* const score) {
   score->score = (size_t)~0U;
   VP8BitWriterInit(&score->bw, 0);

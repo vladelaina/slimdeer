@@ -124,6 +124,7 @@ pub struct CompressedJpeg {
     pub quality: Option<u32>,
     /// Its score against the input as decoded (100 for the input itself).
     pub score: f64,
+    /// Candidates scored in the search, excluding unused encodes.
     pub tries: usize,
     pub rounds: usize,
     /// "hit", "miss" (no quality reaches the target; the closest), or "original" (nothing smaller
@@ -157,8 +158,10 @@ pub fn compress_jpeg(input: &[u8], settings: &Settings) -> Result<CompressedJpeg
     let t = tick();
     let photo = decode(input)?;
     let (w, h) = (photo.width, photo.height);
-    let encoder = search::Encoder::new(&photo);
-    let (scorer, first) = encoder.prepare(settings.device)?;
+    let (encoder, pixels) = search::Encoder::new(photo);
+    let (scorer, first) = encoder.prepare(&pixels, settings.device)?;
+    // The scorer owns its reference and the encoder owns the RGB samples.
+    drop(pixels);
     let target = match settings.target {
         Some(target) => target,
         None => auto_target(w, h),
@@ -258,6 +261,16 @@ pub(crate) fn is_srgb(icc: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_flat_jpeg_stays_within_mozjpeg_quality_range() {
+        let (w, h) = (17000, 12);
+        let rgb = [20, 70, 61].repeat(w * h);
+        let input = mozjpeg::encode(&rgb, w, h, 3, &mozjpeg::Options::default(), None, None).unwrap();
+        let result = compress_jpeg(&input, &Settings::default()).unwrap();
+        assert_eq!(dimensions(&result.jpeg), Some((w, h)));
+        assert_ne!(result.quality, Some(0));
+    }
 
     #[test]
     fn direct_ycbcr_matches_expanded_rgb() {

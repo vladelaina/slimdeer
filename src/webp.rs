@@ -82,7 +82,7 @@ pub struct CompressedWebp {
     /// The level of the lossless candidate kept.
     pub lossless_level: Option<u8>,
     pub lossy_bytes: Option<usize>,
-    /// Lossy files encoded and scored, and in how many rounds.
+    /// Lossy candidates scored in the search, excluding unused encodes.
     pub tries: usize,
     pub rounds: usize,
     /// Automatic quality: the reference lossy file's quality, score and size, and the lossless
@@ -398,10 +398,20 @@ impl Lossies {
         let raw_alpha = pixels.iter().any(|p| p.a < 255);
         let mut lossies = Lossies { source, scorer, raw_alpha, alpha: None, options };
         if raw_alpha {
-            // any quality: only the VP8 data differs; libwebp's alpha effort is its method
-            let settings = libwebp::Lossy { method: alpha_effort, ..lossies.settings(FIRST_QUALITY as u32, libwebp::Tuning::default(), true) };
-            let file = lossies.source.encode(&settings)?;
-            lossies.alpha = riff_chunks(&file).find(|(k, _)| k == b"ALPH").map(|(kind, data)| chunk(&kind, data));
+            let filters = lossies.source.alpha_filters(options.alpha_filtering, alpha_effort);
+            let trial = |&filter: &u8| lossies.source.alpha_trial(filter, alpha_effort);
+            let trials = if w * h <= par::WORKING_PIXELS && filters.len() > 1 { par::map(&filters, trial) } else { filters.iter().map(trial).collect() };
+            // Compare unpadded payload sizes. Keep the first filter on ties.
+            let best = trials.into_iter().collect::<Option<Vec<_>>>().and_then(|v| v.into_iter().min_by_key(Vec::len));
+            lossies.alpha = if let Some(payload) = best {
+                Some(chunk(b"ALPH", &payload))
+            } else {
+                // A failed filter must never silently change the winning file.
+                let settings = libwebp::Lossy { method: alpha_effort, ..lossies.settings(FIRST_QUALITY as u32, libwebp::Tuning::default(), true) };
+                let file = lossies.source.encode(&settings)?;
+                let alpha = riff_chunks(&file).find(|(k, _)| k == b"ALPH");
+                alpha.map(|(kind, data)| chunk(&kind, data))
+            };
         }
         Ok(lossies)
     }
@@ -420,24 +430,49 @@ impl Lossies {
     }
 
     fn evaluate(&self, quality: u32, file: Vec<u8>, tuning: libwebp::Tuning) -> Result<Lossy, Error> {
-        let score = self.scorer.score(libwebp::decode(&file)?.rgba.as_rgba())?;
+        let score = libwebp::with_decoded_rgba(&file, |rgba, _, _| {
+            let pixels = rgba.as_rgba();
+            if self.raw_alpha {
+                self.scorer.score(pixels)
+            } else {
+                self.scorer.score_opaque(pixels)
+            }
+        })??;
         let size = file.len() - if self.raw_alpha { chunk_size(&file, b"ALPH") } else { 0 } + self.alpha.as_ref().map_or(0, Vec::len);
         Ok(Lossy { quality, file, score, raw_alpha: self.raw_alpha, size, tuning })
     }
 
+    /// Speculative rounds need all scores because the target can still change.
+    fn tries(&self, qualities: &[u32], tuning: libwebp::Tuning) -> Result<Vec<Lossy>, Error> {
+        self.round(qualities, tuning, None)
+    }
+
     /// Small candidates can be decoded and scored as soon as each finishes.
     /// For larger images keep only one scoring workspace live at a time.
-    fn tries(&self, qualities: &[u32], tuning: libwebp::Tuning) -> Result<Vec<Lossy>, Error> {
+    fn round(&self, qualities: &[u32], tuning: libwebp::Tuning, target: Option<f64>) -> Result<Vec<Lossy>, Error> {
         let encode = |&q: &u32| self.source.encode(&self.settings(q, tuning, !self.raw_alpha));
-        if cfg!(feature = "parallel") && qualities.len() > 1 && self.scorer.scored_pixels() <= par::WORKING_PIXELS {
+        if !par::can_overlap() {
+            if let Some(target) = target {
+                return quality::until_hit(target, qualities.iter().map(|q| self.evaluate(*q, encode(q)?, tuning)));
+            }
+        } else if qualities.len() > 1 && self.scorer.scored_pixels() <= par::WORKING_PIXELS && target.is_none() {
             let candidates = par::map(qualities, |q| -> Result<_, String> {
                 let file = encode(q).map_err(|e| e.to_string())?;
                 self.evaluate(*q, file, tuning).map_err(|e| e.to_string())
             });
             return Ok(candidates.into_iter().collect::<Result<_, _>>()?);
+        } else if qualities.len() > 1 && self.scorer.scored_pixels() <= par::WORKING_PIXELS {
+            // Encodes remain parallel. Decoding and scoring stop at the first
+            // quality that reaches the target.
+            let files = par::map(qualities, encode);
+            return Ok(quality::until_hit(target.unwrap(), qualities.iter().zip(files).map(|(&q, file)| self.evaluate(q, file?, tuning)))?);
         }
         let files = par::map(qualities, encode);
-        qualities.iter().zip(files).map(|(&q, file)| self.evaluate(q, file?, tuning)).collect()
+        let trials = qualities.iter().zip(files).map(|(&q, file)| self.evaluate(q, file?, tuning));
+        match target {
+            Some(target) => quality::until_hit(target, trials),
+            None => trials.collect(),
+        }
     }
 
     /// A search candidate as it ships: its alpha plane, if any, compressed (`alpha` in place of the
@@ -465,7 +500,7 @@ impl Lossies {
             if let Some(result) = rounds.take_matching(qualities) {
                 return result.map_err(Into::into);
             }
-            self.tries(qualities, tuning(&self.options))
+            self.round(qualities, tuning(&self.options), Some(target))
         })
     }
 }
@@ -571,6 +606,32 @@ fn with_icc(webp: &[u8], icc: &[u8], w: usize, h: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_alpha_matches_the_full_encoder() {
+        let (w, h) = (57, 39);
+        let pixels: Vec<_> = (0..w * h).map(|i| RGBA::new(130, 10, 230, (i * 17 + i / w) as u8)).collect();
+        let source = libwebp::Source::new(pixels.as_bytes(), w, h, true).unwrap();
+        for effort in [0, 3, 5, 6] {
+            for filtering in 0..=2 {
+                let filters = source.alpha_filters(filtering, effort);
+                let payload = filters.iter().map(|&f| source.alpha_trial(f, effort).unwrap()).min_by_key(Vec::len).unwrap();
+                let direct = source
+                    .encode(&libwebp::Lossy {
+                        quality: 90.0,
+                        method: effort,
+                        sharp_yuv: true,
+                        alpha_quality: 100,
+                        alpha_filtering: filtering,
+                        alpha_compression: true,
+                        tuning: Default::default(),
+                    })
+                    .unwrap();
+                let expected = riff_chunks(&direct).find(|(k, _)| k == b"ALPH").unwrap().1;
+                assert_eq!(payload, expected, "effort={effort}, filter={filtering}");
+            }
+        }
+    }
 
     #[test]
     fn a_spliced_alpha_plane_makes_libwebps_own_file() {

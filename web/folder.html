@@ -1,0 +1,1074 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>文件夹图片压缩 · slimdeer</title>
+<!-- native-engine -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#fbfaf6;color:#35251c;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(780px,92%);margin:auto;padding:32px 0}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header strong{font-size:23px;letter-spacing:-1px}
+header strong:before{content:"✳";color:#ed9300;margin-right:8px}
+small,p,summary{color:#74695e;font-size:14px}
+h1{text-align:center;font-size:clamp(30px,6vw,48px);letter-spacing:-.04em;margin:54px 0 6px}
+mark{color:inherit;background:linear-gradient(transparent 66%,#ffdb75 66%)}
+p{text-align:center;margin:0 0 30px}
+section{background:white;border:1px solid #e7e2d6;border-radius:26px;padding:18px;box-shadow:0 12px 40px #48280008}
+#drop{display:grid;justify-items:center;background:#fffbef;border:2px dashed #dfc895;border-radius:16px;padding:34px 10px;gap:10px;text-align:center}
+#drop.over{background:#fff0b9;border-color:#b67500}
+svg{width:122px}
+h2{font-size:21px;margin:0}
+button,a{background:#35251c;color:white;padding:12px 26px;border-radius:32px;font:inherit;font-weight:600;border:0;cursor:pointer;text-decoration:none}
+button:hover,a:hover{background:#594032}
+button:disabled{opacity:.55;cursor:wait}
+#settings{padding:20px 8px 2px}
+#parallel{padding:10px 8px 0}
+#jobs{font:inherit;color:inherit;background:#fffbef;border:1px solid #dfc895;border-radius:8px;padding:5px}
+#batch{scroll-margin-top:12px}
+.loaded #drop{padding:10px;gap:6px}
+.loaded #drop svg,.loaded #drop h2,.loaded #drop>small{display:none}
+#batch button,#result button.secondary{padding:8px 16px;font-size:14px}
+#batch #drop button{padding:10px 20px}
+#actions{margin-top:12px;padding-top:12px;border-top:1px solid #eee7db}
+#actions small{flex:1;min-width:165px}
+#nav{margin-top:12px}
+#nav button:disabled{cursor:default}
+#filter,#failedFilter{width:100%;margin-top:12px;padding:9px 12px;border:1px solid #ded6c8;border-radius:10px;font:inherit}
+#list button[hidden],[hidden]{display:none!important}
+label{display:inline-flex;align-items:center;gap:9px;cursor:pointer}
+input{accent-color:#a55b00}
+#convert{appearance:none;width:42px;height:24px;background:#d5d0c7;border-radius:20px;cursor:pointer;margin:0}
+#convert:before{content:"";display:block;margin:3px;background:white;width:18px;height:18px;border-radius:50%}
+#convert:checked{background:#a55b00}
+#convert:checked:before{transform:translateX(18px)}
+#options{border-top:1px solid #eee7db;margin-top:16px;padding-top:14px}
+#quality{width:clamp(110px,27vw,260px)}
+output{min-width:3ch;font-weight:700}
+#result{margin-top:16px;padding:24px}
+.secondary{background:#f2ebdc;color:#35251c}
+.secondary:hover{background:#e7dcc5}
+#ratio{font-size:24px;display:block;color:#216b54}
+#ratio.grew{color:#a34612}
+#failures{margin-top:14px;padding:14px;background:#fff6ed;border:1px solid #f0dac2;border-radius:14px;color:#873c17}
+#failedList{list-style:none;padding:0;margin:8px 0 0}
+#failedList li{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #f0dac2}
+#failedList span{flex:1;min-width:0}
+#failedList small{display:block;color:#873c17}
+#failedList button{flex-shrink:0}
+#retryFailed{padding:8px 14px;font-size:14px}
+#review{margin-top:20px;border-top:1px solid #e7e2d6;padding-top:16px}
+#current{overflow-wrap:anywhere;margin:10px 0 4px;font-size:15px}
+#sizes{display:block;margin-bottom:12px}
+#compare{position:relative;isolation:isolate;--split:50%;overflow:hidden;border-radius:14px;
+  background:repeating-conic-gradient(#f1eee7 0 25%,#fff 0 50%) 0/20px 20px}
+#compare img{width:100%;height:clamp(220px,48vh,500px);object-fit:contain;display:block;user-select:none}
+#compare #original{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#compare #processed{position:absolute;inset:0;clip-path:inset(0 0 0 var(--split))}
+#compare span{position:absolute;top:10px;left:10px;padding:3px 10px;background:#30261ed9;color:white;border-radius:8px;font-size:13px}
+#compare span+span{left:auto;right:10px}
+#divider{position:absolute;top:0;bottom:0;left:var(--split);width:2px;background:white;transform:translateX(-50%);box-shadow:0 0 4px #0009}
+#divider:after{content:"↔";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font: bold 22px/36px system-ui;text-align:center;background:white;width:36px;border-radius:50%;box-shadow:0 1px 8px #0004}
+#split{position:absolute;inset:0;margin:0;width:100%;height:100%;opacity:0;cursor:ew-resize;touch-action:pan-y}
+#compare:focus-within{outline:3px solid #be820e}
+#list{max-height:240px;overflow:auto;margin-top:14px}
+#list button{display:flex;gap:12px;justify-content:space-between;align-items:center;background:white;color:inherit;font-size:14px;font-weight:400;text-align:left;width:100%;border-radius:9px;padding:10px}
+#list button:hover{background:#faf7ef}
+#list button[aria-pressed=true]{background:#fff1c8;font-weight:600}
+#list span{overflow-wrap:anywhere}
+#list small{white-space:nowrap}
+#single{font-size:14px;padding:7px 14px}
+#unavailable{margin:18px 0}
+@media(max-width:540px){#result{padding:14px}#list button{display:grid;gap:3px}}
+progress{width:100%;height:12px;accent-color:#339064;margin:15px 0}
+ul{max-height:230px;overflow:auto;padding-left:20px;font-size:14px;overflow-wrap:anywhere}
+summary{cursor:pointer;margin-top:12px}
+#formats,#notice{display:block;margin-top:10px}
+#notice{color:#a34612}
+#hint{display:block;margin-top:6px}
+</style>
+<main>
+<header><strong>slimdeer</strong><small>●　仅在本机处理，图片不会上传</small></header>
+<h1>整个文件夹，<mark>一键压缩</mark></h1>
+<p>保留原目录，先对比画质，再下载。</p>
+<section id="batch">
+<div id="drop">
+<svg viewBox="0 0 150 112" aria-hidden="true">
+<path fill="#efa91d" d="M12 92V26Q12 17 21 17H54L67 30H124Q134 30 134 40V92Z"/>
+<g transform="rotate(-11 75 55)"><rect x="39" y="10" width="82" height="78" rx="7" fill="white" stroke="#543220" stroke-width="2"/>
+<rect x="46" y="17" width="68" height="57" rx="3" fill="#b8ddd8"/>
+<circle cx="94" cy="31" r="8" fill="#fff9cd"/>
+<path fill="#42776d" d="M46 61L68 36L88 58L101 46L114 59V74H46Z"/></g>
+<path fill="#ffce4c" d="M11 48H137Q146 48 144 58L135 96Q134 103 125 103H24Q16 103 15 95L6 57Q4 48 11 48"/>
+<path stroke="#59341c" fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="M75 89V64M64 75L75 64L86 75"/>
+</svg>
+<h2>拖入文件夹、ZIP 或图片</h2>
+<small>自动扫描子目录，在本机解压 ZIP。每批 ZIP 内的图片解压后合计最多 1 GB。</small>
+<div class="row"><button id="pick">选择文件夹</button><button class="secondary" id="pickImages">图片或 ZIP</button></div>
+<input hidden type="file" webkitdirectory multiple id="files">
+<input hidden type="file" accept="image/*,.zip,application/zip,application/x-zip-compressed" multiple id="images">
+</div>
+<small id="notice" role="status" hidden></small>
+<div class="row" id="settings">
+<label><input type="checkbox" role="switch" id="convert" aria-controls="options" autocomplete="off">统一转为 WebP</label>
+<small id="engine"></small>
+</div>
+<div id="hardware" class="row" hidden>
+<label><input type="checkbox" id="gpu" checked autocomplete="off">OpenCL 加速</label>
+<small id="device"></small>
+</div>
+<div class="row" id="parallel" hidden>
+<label>并行图片上限 <select id="jobs" autocomplete="off"></select></label>
+<small>单张也会使用多线程。内存紧张时自动减少并行数。</small>
+</div>
+<div hidden id="options">
+<div class="row">
+<label>WebP 质量目标 <input type="range" id="quality" min="1" max="100" value="85" aria-describedby="hint"><output for="quality" id="value">85</output></label>
+<label><input type="checkbox" id="auto">逐张自动选择</label>
+</div>
+<small id="hint">SSIMULACRA2 目标越高，通常画质越好、文件越大。</small>
+</div>
+<small id="formats"></small>
+<div class="row" id="actions" hidden>
+<small>更改格式或质量后，自动从本批原图重新处理。选择新文件会替换本批图片。</small>
+<button class="secondary" id="reset">清空本批</button>
+</div>
+</section>
+<section hidden id="result">
+<div class="row"><div><b id="status" role="status"></b><strong id="ratio"></strong></div>
+<button class="secondary" id="cancel" hidden>停止处理</button>
+<button id="retry" hidden>重新处理</button>
+<button id="download" hidden>下载 ZIP</button></div>
+<progress id="bar" aria-label="处理进度"></progress>
+<small id="stats"></small>
+<div id="updated" role="status" hidden>重试成功，已更新压缩包。请重新下载 ZIP 以包含补回的图片。</div>
+<div id="failures" hidden>
+<div class="row"><strong id="failedCount" role="status"></strong><button id="retryFailed">仅重试失败项</button></div>
+<small>点击重试后，使用原图和当前设置逐张处理，保留成功项。批量处理期间可先排队。</small>
+<input type="search" id="failedFilter" aria-label="搜索失败的图片" placeholder="在失败项中搜索文件名或目录" hidden>
+<small id="noFailedMatch" hidden>没有匹配的失败项。</small>
+<ul id="failedList"></ul>
+</div>
+<details id="details" hidden><summary>查看读取错误、跳过和重名文件</summary><ul id="log"></ul></details>
+<div id="review" hidden>
+<div class="row"><h2>画质对比</h2><a id="single" class="secondary" download>下载当前图片</a></div>
+<h3 id="current"></h3>
+<small id="sizes"></small>
+<div id="compare">
+<img id="original" alt="原图"><img id="processed" alt="处理后">
+<span>原图</span><span>处理后</span>
+<div id="divider"></div>
+<input id="split" type="range" min="0" max="100" value="50" aria-label="左右拖动对比原图与处理后图片">
+</div>
+<p id="unavailable" hidden>无法预览此图片，仍可下载查看。</p>
+<small id="help">左右拖动竖线查看差异，点击下方文件切换图片。</small>
+<div class="row" id="nav">
+<button class="secondary" id="prev">← 上一张</button><small id="position"></small>
+<button class="secondary" id="next">下一张 →</button>
+</div>
+<input id="filter" type="search" aria-label="搜索图片" placeholder="搜索文件名或目录">
+<small id="noMatch" hidden>没有匹配的图片</small>
+<div id="list" role="group" aria-label="图片列表"></div>
+</div>
+</section>
+</main>
+<script id="checksum">
+const table = Uint32Array.from({length:256}, (_,n) => {
+  for (let i=0;i<8;i++) n = (n>>>1) ^ ((n&1) ? 0xedb88320 : 0);
+  return n;
+});
+// Slicing-by-8 CRC32 for ZIP validation and output. DataView handles
+// unaligned stream chunks and fixes the byte order on all platforms.
+const advanceCRC = prev => prev.map(x => table[x&255] ^ (x>>>8));
+const t1 = advanceCRC(table), t2 = advanceCRC(t1), t3 = advanceCRC(t2), t4 = advanceCRC(t3);
+const t5 = advanceCRC(t4), t6 = advanceCRC(t5), t7 = advanceCRC(t6);
+function crc32(bytes,previous=0) {
+  let crc = ~previous, i = 0;
+  const view = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  for (;i+8<=bytes.length;i+=8) {
+    const a = crc^view.getUint32(i,true), b = view.getUint32(i+4,true);
+    crc = t7[a&255]^t6[(a>>>8)&255]^t5[(a>>>16)&255]^t4[a>>>24]
+        ^ t3[b&255]^t2[(b>>>8)&255]^t1[(b>>>16)&255]^table[b>>>24];
+  }
+  for (;i<bytes.length;i++) crc = table[(crc^bytes[i])&255] ^ (crc>>>8);
+  return ~crc >>> 0;
+}
+</script>
+<script id="worker" type="text/plain">
+// Each worker reuses its own graphics context. Flip the bitmap's top-down
+// rows into WebGL's bottom-up drawing buffer without resampling.
+let gpu, gl, texture, framebuffer, cpu;
+function render(bitmap) {
+  const {width:w, height:h} = bitmap;
+  if (!gpu) {
+    gpu = new OffscreenCanvas(1, 1);
+    gl = gpu.getContext('webgl2', {antialias:false, premultipliedAlpha:false,
+      preserveDrawingBuffer:true, failIfMajorPerformanceCaveat:true});
+    if (gl) {
+      texture = gl.createTexture();
+      framebuffer = gl.createFramebuffer();
+    }
+  }
+  if (gl && !gl.isContextLost() && Math.max(w,h) <= gl.getParameter(gl.MAX_TEXTURE_SIZE)) {
+    gpu.width = w;
+    gpu.height = h;
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    if (gl.drawingBufferWidth === w && gl.drawingBufferHeight === h &&
+        gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+      gl.blitFramebuffer(0,0,w,h,0,h,w,0,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+      if (gl.getError() === gl.NO_ERROR && !gl.isContextLost()) return gpu;
+    }
+  }
+  cpu ??= new OffscreenCanvas(w,h);
+  cpu.width = w;
+  cpu.height = h;
+  cpu.getContext('2d').drawImage(bitmap,0,0);
+  return cpu;
+}
+
+let api;
+onmessage = async ({data:{file, moduleURL, module, convert, target, endpoint, gpu:useGPU}}) => {
+  let bitmap, large = false, simultaneous = 0;
+  try {
+    if (!endpoint && !api) {
+      const bindings = await import(moduleURL);
+      await bindings.default({module_or_path:module});
+      api = bindings;
+    }
+    const head = new Uint8Array(await file.slice(0,endpoint ? 30 : 65536).arrayBuffer());
+    const tag = offset => String.fromCharCode(...head.slice(offset,offset+4));
+    const webp = tag(0)==='RIFF' && tag(8)==='WEBP';
+    const animated = webp && tag(12)==='VP8X' && (head[20]&2);
+    const jpeg = head[0]===255 && head[1]===216 && head[2]===255;
+    const png = tag(0)==='\x89PNG';
+    const format = convert || webp ? 'webp' : jpeg ? 'jpeg' : png ? 'png' : null;
+    if (!format && /\.(png|apng|jpe?g|jfif|webp)$/i.test(file.name)) throw Error('无法识别图片格式');
+    let mode = 'slimdeer';
+    let bytes;
+    if (animated || !format) {
+      bytes = new Uint8Array(await file.arrayBuffer());
+      mode = '原样保留';
+    } else {
+      let input = file;
+      // The native decoder checks dimensions itself. Avoid decoding every
+      // input twice and only rasterize formats that need conversion to PNG.
+      const rasterize = !jpeg && !webp && !png;
+      if (!endpoint || rasterize) {
+        // A header usually gives Wasm enough information to schedule the
+        // job without first decoding a second full bitmap in the browser.
+        const dimensions = rasterize ? null : api.image_dimensions(head);
+        if (!dimensions) bitmap = await createImageBitmap(file, {premultiplyAlpha:'none'});
+        const [width,height] = dimensions || [bitmap.width,bitmap.height];
+        if (format==='webp' && Math.max(width,height)>16383)
+          throw Error('原图 '+width+' × '+height+'，WebP 格式每边最多 16383 像素。请关闭「统一转为 WebP」以保留原尺寸。');
+        if (Math.max(width,8)*Math.max(height,8)>16384*16384)
+          throw Error('原图 '+width+' × '+height+'，超过画质评分引擎支持的 268435456 像素');
+        large = width*height > 40e6;
+        if (rasterize) {
+          const canvas = render(bitmap);
+          input = await canvas.convertToBlob({type:'image/png'});
+          if (canvas === gpu && gl.isContextLost()) throw Error('WebGL 上下文丢失');
+        }
+        bitmap?.close();
+        bitmap = null;
+      }
+      if (endpoint) {
+        const url = endpoint+'/'+(useGPU?'gpu':'cpu')+'/'+format+'/'+(target ?? 'auto');
+        const response = await fetch(url,{method:'POST',headers:{'X-Slimdeer':'1'},body:input,redirect:'error'});
+        if (!response.ok) throw Error(await response.text() || '本机压缩失败');
+        simultaneous = Number(response.headers.get('X-Slimdeer-Active'));
+        mode = response.headers.get('X-Slimdeer-Device')==='gpu' ? 'Rust · CPU + OpenCL' : 'Rust · CPU';
+        if (useGPU && mode==='Rust · CPU') mode += '（已回退到 CPU）';
+        bytes = new Uint8Array(await response.arrayBuffer());
+      } else {
+        const encode = async () => {
+          const source = input===file && head.length===file.size ? head : new Uint8Array(await input.arrayBuffer());
+          const result = format==='webp' ? api.compress_webp(source, target)
+            : jpeg ? api.compress_jpeg(source) : api.compress(source);
+          try { return result[format]; }
+          finally { result.free(); }
+        };
+        // Each worker owns a separate Wasm heap. Only one oversized image
+        // should grow a heap at a time, and that worker is released afterwards.
+        bytes = large && navigator.locks
+          ? await navigator.locks.request('slimdeer-large-image',encode) : await encode();
+      }
+    }
+    postMessage({blob:new Blob([bytes],{type:format ? 'image/'+format : file.type}), crc:crc32(bytes), mode, simultaneous, release:large && !endpoint});
+  } catch (e) {
+    postMessage({error:endpoint && e.message==='Failed to fetch' ? '无法连接本机引擎，请重新启动 slimdeer-desktop' : e.message || '无法压缩图片'});
+  } finally {
+    bitmap?.close();
+  }
+};
+</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const desktop = document.querySelector('meta[name="slimdeer-native"]')?.dataset;
+const threads = desktop ? Number(desktop.jobs) : Math.min(navigator.hardwareConcurrency || 4, navigator.deviceMemory <= 4 ? 1 : 3);
+$('engine').textContent = desktop ? '本机 Rust · CPU 线程池 '+desktop.threads+' 线程' : 'WebAssembly · CPU · 最多 '+threads+' 张并行';
+if (desktop) {
+  $('hardware').hidden = false;
+  $('parallel').hidden = false;
+  for (let n=threads;n>=1;n--) $('jobs').add(new Option(n+' 张'+(n===threads?'（自动）':''),String(n)));
+  $('gpu').checked = !!desktop.gpu;
+  $('gpu').disabled = !desktop.gpu;
+  $('device').textContent = desktop.gpu || 'OpenCL 不可用，已使用 CPU';
+}
+/* portable engine */
+async function loadEngine() {
+  if (desktop) return {endpoint:location.origin+'/compress'};
+  if (location.protocol==='file:' && !window.localEngine) {
+    await new Promise((resolve,reject) => {
+      const script = document.createElement('script');
+      script.onload = resolve;
+      script.onerror = () => reject(Error('缺少本地引擎，请先运行 web/build.sh'));
+      script.src = 'pkg/folder-engine.js';
+      document.head.append(script);
+    });
+  }
+  if (window.localEngine) {
+    const {glue, wasm} = window.localEngine;
+    const moduleURL = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(glue);
+    const module = await WebAssembly.compile(Uint8Array.from(atob(wasm), c => c.charCodeAt(0)));
+    return {moduleURL, module};
+  }
+  const moduleURL = new URL('pkg/slimdeer_wasm.js',location.href).href;
+  const response = await fetch('pkg/slimdeer_wasm_bg.wasm');
+  if (!response.ok) throw Error('找不到 slimdeer 引擎，请先运行 web/build.sh');
+  return {moduleURL, module:await WebAssembly.compile(await response.arrayBuffer())};
+}
+let engine;
+const workerURL = URL.createObjectURL(new Blob([$('checksum').textContent,$('worker').textContent], {type:'text/javascript'}));
+
+// Read the central directory first so non-images never need to be inflated.
+async function zipDirectory(file) {
+  const tail = new DataView(await file.slice(-65557).arrayBuffer());
+  let end = tail.byteLength-22;
+  while (end>=0 && (tail.getUint32(end,true)!==0x06054b50 ||
+    end+22+tail.getUint16(end+20,true)!==tail.byteLength)) end--;
+  if (end<0) throw Error('ZIP 不完整或格式无效');
+  const count = tail.getUint16(end+10,true);
+  const length = tail.getUint32(end+12,true), offset = tail.getUint32(end+16,true);
+  if (tail.getUint32(end+4,true) || tail.getUint16(end+8,true)!==count ||
+      count===65535 || length===0xffffffff || offset===0xffffffff)
+    throw Error('暂不支持分卷 ZIP 或 ZIP64');
+  if (length>32*1024*1024 || offset+length>file.size-tail.byteLength+end)
+    throw Error('ZIP 目录过大或损坏');
+  const dir = new DataView(await file.slice(offset,offset+length).arrayBuffer());
+  const utf8 = new TextDecoder('utf-8',{fatal:true});
+  const entries = [];
+  let pos = 0;
+  for (let i=0;i<count;i++) {
+    if (pos+46>length || dir.getUint32(pos,true)!==0x02014b50) throw Error('ZIP 目录损坏');
+    const word = n => dir.getUint16(pos+n,true), wide = n => dir.getUint32(pos+n,true);
+    const next = pos+46+word(28)+word(30)+word(32);
+    if (next>length) throw Error('ZIP 文件名损坏');
+    const name = new Uint8Array(dir.buffer,pos+46,word(28));
+    let path;
+    try { path = utf8.decode(name); }
+    catch { path = new TextDecoder('gb18030').decode(name); }
+    entries.push({path:path.replace(/\\/g,'/').replace(/^(\.\/)+/,''),
+      flags:word(8), method:word(10), crc:wide(16), packed:wide(20), size:wide(24),
+      start:wide(42), limit:offset});
+    pos = next;
+  }
+  return entries;
+}
+
+async function extractImage(zip,entry) {
+  const {flags,method,crc,packed,size,start,limit,path} = entry;
+  if (flags&1) throw Error('请先解密 ZIP');
+  if (method!==0 && method!==8) throw Error('只支持存储和 Deflate 压缩方式');
+  if (start+30>limit) throw Error('ZIP 文件位置无效');
+  const header = new DataView(await zip.slice(start,start+30).arrayBuffer());
+  const offset = start+30+header.getUint16(26,true)+header.getUint16(28,true);
+  if (header.getUint32(0,true)!==0x04034b50 || header.getUint16(8,true)!==method ||
+      offset+packed>limit || (!method && size!==packed)) throw Error('ZIP 文件头损坏');
+  const data = zip.slice(offset,offset+packed);
+  let stream = data.stream();
+  if (method===8) {
+    if (!globalThis.DecompressionStream) throw Error('请使用新版 Chrome 或 Edge 解压 ZIP');
+    stream = stream.pipeThrough(new DecompressionStream('deflate-raw'));
+  }
+  let total = 0, actual = 0;
+  const parts = [];
+  for await (const chunk of stream) {
+    total += chunk.length;
+    if (total>size) throw Error('解压大小异常');
+    actual = crc32(chunk,actual);
+    if (method===8) parts.push(chunk);
+  }
+  if (total!==size || actual!==crc) throw Error('ZIP 文件校验失败');
+  const name = path.split('/').pop();
+  const ext = name.split('.').pop().toLowerCase();
+  const mime = {jpg:'jpeg',jfif:'jpeg',svg:'svg+xml',ico:'x-icon'}[ext] || ext;
+  return new File(method===8 ? parts : [data],name,{type:'image/'+mime});
+}
+
+// Only expand explicitly selected archives, not ZIPs found inside a folder.
+const isZip = ({file,path}) => !path.includes('/') &&
+  (/\.zip$/i.test(file.name) || /^application\/(x-zip-compressed|zip)$/.test(file.type));
+async function expandArchives(inputs,issues) {
+  const files = [];
+  let budget = 1_000_000_000;
+  for (const input of inputs) {
+    if (!isZip(input)) {
+      files.push(input);
+      continue;
+    }
+    const {file,path} = input;
+    const prefix = inputs.length===1 ? '' : path.replace(/\.zip$/i,'')+'/';
+    let entries;
+    try { entries = await zipDirectory(file); }
+    catch (e) { issues.push(path+' · '+e.message); continue; }
+    let skipped = 0;
+    for (const [index,entry] of entries.entries()) {
+      const inner = entry.path;
+      if (inner.endsWith('/') || inner.startsWith('__MACOSX/') || /(^|\/)\._/.test(inner)) continue;
+      if (!validPath(inner)) { issues.push(inner+' · 路径无效'); continue; }
+      if (!imageName.test(inner)) { skipped++; continue; }
+      if (entry.size>budget) throw Error('ZIP 内图片解压总量超过 1 GB，请分批处理');
+      budget -= entry.size;
+      $('notice').textContent = '正在读取 '+file.name+' · '+(index+1)+' / '+entries.length;
+      try { files.push({file:await extractImage(file,entry),path:prefix+inner}); }
+      catch (e) { issues.push(path+' / '+inner+' · '+e.message); }
+    }
+    if (skipped) issues.push(path+' · 已跳过 '+skipped+' 个非图片文件');
+  }
+  return files;
+}
+
+// ZIP store mode: the images are already compressed.
+function zip(items) {
+  const local = [], central = [];
+  let offset = 0, length = 0;
+  const encoder = new TextEncoder();
+  function fields(...values) {
+    const view = new DataView(new ArrayBuffer(values.length*2));
+    values.forEach((v,i) => view.setUint16(i*2,v,true));
+    return view;
+  }
+  for (const {path,blob,crc} of items) {
+    const name = encoder.encode(path), size = blob.size;
+    if (name.length>65535 || size>=0xffffffff) throw Error('文件名或文件超出 ZIP 限制');
+    const common = [20,0x800,0,0,33,crc,crc>>>16,size,size>>>16,size,size>>>16,name.length,0];
+    local.push(fields(0x4b50,0x0403,...common),name,blob);
+    central.push(fields(0x4b50,0x0201,20,...common,0,0,0,0,0,offset,offset>>>16),name);
+    offset += 30+name.length+size;
+    length += 46+name.length;
+  }
+  const n = items.length;
+  if (n>=65535 || offset+length+22>=0xffffffff) throw Error('超出 ZIP 容量，请分批处理');
+  return new Blob([...local,...central,fields(0x4b50,0x0605,0,0,n,n,length,length>>>16,offset,offset>>>16,0)],
+    {type:'application/zip'});
+}
+
+function note(message) {
+  $('details').hidden = false;
+  const li = document.createElement('li');
+  li.textContent = message;
+  $('log').append(li);
+}
+async function walk(entry, prefix, list, warnings) {
+  const path = prefix+entry.name;
+  try {
+    if (entry.kind === 'directory') {
+      for await (const child of entry.values()) await walk(child,path+'/',list,warnings);
+    } else if (entry.kind === 'file') {
+      list.push({path,file:await entry.getFile()});
+    } else if (entry.isFile) {
+      const file = await new Promise((ok,fail) => entry.file(ok,fail));
+      list.push({path,file});
+    } else {
+      const reader = entry.createReader();
+      while (true) {
+        const batch = await new Promise((ok,fail) => reader.readEntries(ok,fail));
+        if (!batch.length) break;
+        for (const child of batch) await walk(child,path+'/',list,warnings);
+      }
+    }
+  } catch (e) {
+    warnings.push(path+' · 读取失败 '+e.message);
+  }
+}
+
+const imageName = /\.(jpe?g|jfif|png|apng|avif|gif|bmp|webp|ico|svg|heic|heif|tiff?)$/i;
+function validPath(path) {
+  return path.split('/').every(p => p && p!=='.' && p!=='..' && !/[\\:\x00-\x1f]/.test(p));
+}
+function isImage({file,path}) {
+  return file.type.startsWith('image/') || imageName.test(path);
+}
+function prepare(list,convert) {
+  const jobs = [], used = new Set();
+  // Reserve original stems before assigning numbered alternatives.
+  list.sort((a,b) => Number(/\.webp$/i.test(b.path))-Number(/\.webp$/i.test(a.path))
+    || a.path.localeCompare(b.path));
+  for (const entry of list) {
+    const {file,path} = entry;
+    if (!isImage(entry)) {
+      note(path+' · 跳过非图片');
+      continue;
+    }
+    if (!validPath(path)) {
+      note(path+' · 路径无效');
+      continue;
+    }
+    const stem = path.lastIndexOf('.') > path.lastIndexOf('/')+1 ? path.slice(0,path.lastIndexOf('.')) : path;
+    const ext = convert ? '.webp' : path.slice(stem.length);
+    const target = stem+ext, key = target.normalize().toLowerCase();
+    jobs.push({id:entry.id,file,source:path,stem,ext,path:used.has(key) ? null : target});
+    used.add(key);
+  }
+  for (const job of jobs) {
+    if (job.path) continue;
+    let i=2;
+    do job.path = job.stem+' ('+(i++)+')'+job.ext;
+    while (used.has(job.path.normalize().toLowerCase()));
+    used.add(job.path.normalize().toLowerCase());
+    note(job.source+' → '+job.path);
+  }
+  return jobs;
+}
+function size(bytes) {
+  if (bytes < 1024) return bytes+' B';
+  return bytes < 1048576 ? (bytes/1024).toFixed(1)+' KB' : (bytes/1048576).toFixed(2)+' MB';
+}
+function change(before,after) {
+  if (!before || before===after) return '大小不变';
+  const percent = Math.abs(before-after)*100/before;
+  return (after<before ? '节省 ' : '增大 ')+(percent<0.1 ? '<0.1' : percent.toFixed(1))+'%';
+}
+let previewURLs = [], archiveURL, selected, lastFile;
+let matches = [];
+function navigate(index) {
+  if (!matches[index]) return;
+  matches[index].click();
+  const list = $('list');
+  const top = selected.getBoundingClientRect().top-list.getBoundingClientRect().top;
+  if (top<0 || top+selected.offsetHeight>list.clientHeight) list.scrollTop += top;
+}
+$('prev').onclick = () => navigate(matches.indexOf(selected)-1);
+$('next').onclick = () => navigate(matches.indexOf(selected)+1);
+function updateNavigation() {
+  const index = matches.indexOf(selected);
+  $('position').textContent = (index+1)+' / '+matches.length;
+  $('prev').disabled = index<=0;
+  $('next').disabled = index<0 || index>=matches.length-1;
+}
+function filterList() {
+  const query = $('filter').value.trim().toLowerCase();
+  matches = Array.from($('list').children).filter(button => {
+    button.hidden = !button.title.toLowerCase().includes(query);
+    return !button.hidden;
+  });
+  $('noMatch').hidden = matches.length!==0;
+  if (!matches.includes(selected) && matches.length) navigate(0);
+  updateNavigation();
+}
+$('filter').oninput = filterList;
+function clearPreview() {
+  for (const url of previewURLs) URL.revokeObjectURL(url);
+  previewURLs = [];
+  for (const id of ['original','processed']) $(id).removeAttribute('src');
+  $('single').removeAttribute('href');
+}
+$('split').oninput = () => $('compare').style.setProperty('--split',$('split').value+'%');
+function preview(job,button) {
+  if (selected===button) return;
+  selected?.setAttribute('aria-pressed','false');
+  selected = button;
+  updateNavigation();
+  button.setAttribute('aria-pressed','true');
+  clearPreview();
+  $('current').textContent = job.source===job.path ? job.path : job.source+' → '+job.path;
+  $('sizes').textContent = size(job.file.size)+' → '+size(job.blob.size)+' · '+change(job.file.size,job.blob.size)+' · '+job.mode;
+  $('compare').hidden = $('help').hidden = false;
+  $('unavailable').hidden = true;
+  if (lastFile!==job.file) $('split').value = 50;
+  lastFile = job.file;
+  $('split').oninput();
+  // Keep only the selected pair decoded, even for very large folders.
+  previewURLs = [job.file,job.blob].map(file => URL.createObjectURL(file));
+  $('original').src = previewURLs[0];
+  $('processed').src = $('single').href = previewURLs[1];
+  $('single').download = job.path.split('/').pop();
+  const urls = previewURLs;
+  Promise.all([$('original').decode(),$('processed').decode()]).then(() => {
+    if (previewURLs===urls) $('sizes').textContent += ' · '+$('original').naturalWidth+' × '+$('original').naturalHeight;
+  }).catch(() => {
+    if (previewURLs!==urls) return;
+    $('compare').hidden = $('help').hidden = true;
+    $('unavailable').hidden = false;
+  });
+}
+function showResults(items) {
+  if (archiveURL) {
+    URL.revokeObjectURL(archiveURL);
+    $('updated').hidden = false;
+  }
+  archiveURL = null;
+  selected = null;
+  $('list').replaceChildren();
+  $('bar').hidden = true;
+  $('review').hidden = $('download').hidden = false;
+  const root = items[0].path.split('/')[0];
+  $('download').onclick = () => {
+    try {
+      archiveURL ??= URL.createObjectURL(zip(items));
+      const link = document.createElement('a');
+      link.download = archiveName || (items.every(job => job.path.startsWith(root+'/')) ? root : 'slimdeer')+'.zip';
+      link.href = archiveURL;
+      link.click();
+      $('updated').hidden = true;
+    } catch (e) {
+      $('status').textContent = e.message;
+    }
+  };
+  const list = document.createDocumentFragment();
+  let preferred;
+  for (const job of items) {
+    const button = document.createElement('button');
+    const name = document.createElement('span'), delta = document.createElement('small');
+    name.textContent = job.source;
+    button.title = job.source+' → '+job.path;
+    if (job.file===lastFile) preferred = button;
+    delta.textContent = change(job.file.size,job.blob.size);
+    button.append(name,delta);
+    button.setAttribute('aria-pressed','false');
+    button.onclick = () => preview(job,button);
+    list.append(button);
+  }
+  $('list').append(list);
+  $('list').scrollTop = 0;
+  $('nav').hidden = $('list').hidden = items.length===1;
+  $('help').textContent = items.length===1 ? '左右拖动竖线查看差异。' : '左右拖动竖线查看差异，点击下方文件切换图片。';
+  $('filter').hidden = items.length<2;
+  if (items.length===1) $('filter').value = '';
+  matches = Array.from($('list').children);
+  navigate(Math.max(0,matches.indexOf(preferred)));
+  filterList();
+}
+// Each run owns its workers and results so a cancelled run cannot publish a stale download.
+let originals = [], warnings = [], scanning = false, active, timer, archiveName;
+// Keep recent successful outputs only within this selection. IDs are the
+// stable input indices assigned after scanning, never paths or output names.
+const recent = new Map();
+const recentLimit = 64 * 1024 * 1024;
+let recentBytes = 0;
+function forgetOutputs() {
+  recent.clear();
+  recentBytes = 0;
+}
+function remember(key,data) {
+  if (recent.has(key) || data.blob.size>recentLimit || data.mode.includes('回退')) return;
+  while (recentBytes+data.blob.size>recentLimit || recent.size>=4096) {
+    const oldest = recent.keys().next().value;
+    recentBytes -= recent.get(oldest).blob.size;
+    recent.delete(oldest);
+  }
+  recent.set(key,{...data, simultaneous:0});
+  recentBytes += data.blob.size;
+}
+// Only look at bytes for possible duplicates. Compare exact contents in
+// bounded chunks, and skip the optimization if a file cannot be read.
+async function sameFile(a,b) {
+  const step = 256*1024;
+  for (let i=0;i<a.size;i+=step) {
+    const [x,y] = await Promise.all([a,b].map(file => file.slice(i,i+step).arrayBuffer()));
+    const left = new Uint8Array(x), right = new Uint8Array(y);
+    if (left.length!==right.length) return false;
+    for (let j=0;j<left.length;j++) if (left[j]!==right[j]) return false;
+  }
+  return true;
+}
+async function identifyInputs(files) {
+  const bySize = new Map();
+  for (const [index,entry] of files.entries()) {
+    entry.id = index;
+    if (!isImage(entry)) continue;
+    const {file} = entry;
+    const key = file.type+'|'+file.size+'|'+file.name.split('.').pop().toLowerCase();
+    const first = bySize.get(key);
+    if (!first) bySize.set(key,entry);
+    else if (await sameFile(file,first.file).catch(()=>false)) entry.id = first.id;
+  }
+}
+function syncSettings() {
+  const convert = $('convert').checked;
+  $('options').hidden = !convert;
+  $('quality').disabled = !convert || $('auto').checked;
+  $('value').value = $('auto').checked ? '自动' : $('quality').value;
+  $('formats').textContent = convert
+    ? '转换后只更换扩展名，重名时添加序号。动态 WebP 原样保留，其他动图转码只保留首帧。'
+    : 'slimdeer 自动压缩 PNG、JPEG 和静态 WebP。其他图片原样保留。';
+}
+$('jobs').onchange = $('gpu').onchange = () => { forgetOutputs(); schedule(0); };
+$('convert').onchange = $('auto').onchange = () => schedule(0);
+$('quality').oninput = () => schedule(450);
+syncSettings();
+function stop() {
+  clearTimeout(timer);
+  active?.abort();
+  active = null;
+  $('cancel').hidden = true;
+}
+function clearResults() {
+  stop();
+  $('download').disabled = false;
+  $('cancel').textContent = '停止处理';
+  $('failures').hidden = $('updated').hidden = true;
+  $('failedFilter').value = '';
+  $('failedFilter').oninput = null;
+  $('failedList').replaceChildren();
+  $('retryFailed').onclick = null;
+  $('details').hidden = $('download').hidden = $('review').hidden = true;
+  $('retry').hidden = true;
+  $('bar').hidden = false;
+  $('ratio').textContent = '';
+  $('download').onclick = null;
+  $('list').replaceChildren();
+  matches = [];
+  selected = null;
+  clearPreview();
+  if (archiveURL) URL.revokeObjectURL(archiveURL);
+  archiveURL = null;
+  $('log').replaceChildren();
+  $('stats').textContent = '';
+  $('bar').removeAttribute('value');
+}
+function reset() {
+  clearResults();
+  forgetOutputs();
+  $('notice').hidden = true;
+  originals = [];
+  archiveName = '';
+  warnings = [];
+  lastFile = null;
+  $('filter').value = '';
+  $('actions').hidden = $('result').hidden = true;
+  $('batch').classList.remove('loaded');
+}
+$('reset').onclick = reset;
+$('cancel').onclick = () => {
+  if (active?.stopRetries) {
+    active.stopRetries();
+    return;
+  }
+  clearResults();
+  $('status').textContent = '已停止，原图仍在本页';
+  $('retry').hidden = false;
+  $('bar').hidden = true;
+};
+$('retry').onclick = () => schedule(0);
+async function run(scan) {
+  if (scanning) return;
+  // Keep the current batch usable if the incoming drop is empty or unreadable.
+  scanning = $('pick').disabled = $('pickImages').disabled = $('reset').disabled = true;
+  $('notice').hidden = false;
+  $('notice').textContent = '正在扫描图片…';
+  const issues = [];
+  try {
+    const inputs = await scan(issues);
+    const files = await expandArchives(inputs,issues);
+    if (!files.some(isImage)) throw Error(issues[0] || '没有找到可处理的图片');
+    await identifyInputs(files);
+    reset();
+    if (inputs.length===1 && isZip(inputs[0])) archiveName = inputs[0].file.name.replace(/\.zip$/i,'')+'-slimdeer.zip';
+    originals = files;
+    warnings = issues;
+  } catch (e) {
+    $('notice').textContent = e.message+(originals.length ? '，已保留当前批次。' : '');
+    return;
+  } finally {
+    scanning = $('pick').disabled = $('pickImages').disabled = $('reset').disabled = false;
+  }
+  $('result').hidden = false;
+  $('actions').hidden = false;
+  $('batch').classList.add('loaded');
+  $('batch').scrollIntoView({block:'start'});
+  schedule(0);
+}
+function schedule(delay) {
+  syncSettings();
+  if (!originals.length) return;
+  clearResults();
+  $('cancel').hidden = false;
+  $('status').textContent = delay ? '调整结束后将自动重新处理…' : '准备处理原图…';
+  timer = setTimeout(processBatch,delay);
+}
+async function processBatch() {
+  const controller = new AbortController();
+  active = controller;
+  const {signal} = controller;
+  const convert = $('convert').checked;
+  const target = convert && !$('auto').checked ? Number($('quality').value) : undefined;
+  const gpu = !!desktop && $('gpu').checked;
+  const started = performance.now();
+  const mode = convert ? 'WebP · 质量目标 '+(target ?? '自动') : '原格式 · 自动质量';
+  try {
+    warnings.forEach(note);
+    const jobs = prepare(originals,convert);
+    if (!jobs.length) throw Error('没有找到可处理的图片');
+    $('status').textContent = '正在加载 slimdeer…';
+    engine ??= loadEngine().catch(error => { engine = null; throw error; });
+    const bindings = await engine;
+    signal.throwIfAborted();
+    const groups = new Map();
+    const outputKey = job => job.id+'|'+convert+'|'+(target ?? 'auto')+'|'+gpu;
+    for (const job of jobs) {
+      const key = outputKey(job);
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push(job);
+    }
+    let next=0, done=0, before=0, after=0, peak=0, reused=0;
+    const failures = new Map(), pending = new Set();
+    let running = true, elapsed = 0, displayed = 0;
+    const search = $('failedFilter');
+    search.oninput = () => {
+      const query = search.value.trim().toLowerCase();
+      for (const [job,row] of failures) row.li.hidden = !job.source.toLowerCase().includes(query);
+      refreshFailures();
+    };
+    function refreshFailures() {
+      $('failures').hidden = !failures.size;
+      $('failedCount').textContent = '失败 '+failures.size+' 张'+(pending.size ? ' · 已排队 '+pending.size+' 张' : '');
+      const filtered = !!search.value.trim();
+      search.hidden = failures.size <= 5 && !filtered;
+      $('noFailedMatch').hidden = !filtered || !!$('failedList').querySelector('li:not([hidden])');
+      $('retryFailed').textContent = filtered ? '重试匹配项' : '仅重试失败项';
+      $('retryFailed').disabled = filtered ? !$('failedList').querySelector('li:not([hidden]) button:enabled') : pending.size===failures.size;
+    }
+    function retry(items) {
+      if (signal.aborted) return;
+      for (const job of items) {
+        const row = failures.get(job);
+        if (!row || row.li.hidden || pending.has(job)) continue;
+        pending.add(job);
+        row.button.disabled = true;
+        row.button.textContent = '已排队';
+      }
+      refreshFailures();
+      if (!running && pending.size) runRetries();
+    }
+    $('retryFailed').onclick = () => retry(failures.keys());
+    function reportFailure(job,error) {
+      if (!failures.has(job)) {
+        const li = document.createElement('li'), name = document.createElement('span');
+        const button = document.createElement('button'), reason = document.createElement('small');
+        name.textContent = job.source;
+        name.append(reason);
+        button.className = 'secondary';
+        button.setAttribute('aria-label','重试 '+job.source);
+        button.onclick = () => retry([job]);
+        li.hidden = !job.source.toLowerCase().includes(search.value.trim().toLowerCase());
+        li.append(name,button);
+        $('failedList').append(li);
+        failures.set(job,{li,button,reason,attempts:0});
+      }
+      const {button,reason,attempts} = failures.get(job);
+      const detail = /out of memory|memory allocation failed/i.test(error) ? '内存不足' : error;
+      reason.textContent = (attempts ? '重试 '+attempts+' 次后仍失败 · ' : '')+detail;
+      button.disabled = false;
+      button.textContent = '重试';
+      refreshFailures();
+    }
+    const queue = [];
+    function complete(group,data) {
+      if (data.error) {
+        for (const job of group) reportFailure(job,data.error);
+      } else {
+        peak = Math.max(peak,data.simultaneous);
+        before += group[0].file.size*group.length;
+        after += data.blob.size*group.length;
+        for (const job of group) Object.assign(job,data);
+      }
+    }
+    for (const [key,group] of groups) {
+      const cached = recent.get(key);
+      if (cached) {
+        complete(group,cached);
+        reused += group.length;
+        done += group.length;
+      } else queue.push({key,group});
+    }
+    // Start larger inputs first without reordering the preview or archive.
+    queue.sort((a,b)=>b.group[0].file.size-a.group[0].file.size);
+    const count = Math.min(desktop ? Number($('jobs').value) : threads,queue.length);
+    const concurrency = () => (peak ? ' · 本机并行峰值 '+peak+' 张' : '')+(reused ? ' · 复用 '+reused+' 张' : '');
+    $('bar').max = jobs.length;
+    function update() {
+      $('bar').value = done;
+      $('status').textContent = (convert ? '正在转换 ' : '正在压缩 ')+done+' / '+jobs.length+' · '+Math.floor(done*100/jobs.length)+'%';
+      $('stats').textContent = mode+' · 并行上限 '+count+' 张'+concurrency()+' · '+size(before)+' → '+size(after);
+    }
+    update();
+    async function withWorker(token,work) {
+      let worker, rejectPending;
+      const cancel = () => {
+        worker?.terminate();
+        rejectPending?.(token.reason);
+      };
+      token.addEventListener('abort',cancel,{once:true});
+      try {
+        await work(async job => {
+          token.throwIfAborted();
+          try {
+            // Wasm bindings are installed on the first job of each worker.
+            const init = !worker || desktop ? bindings : {};
+            worker ??= new Worker(workerURL);
+            const data = await new Promise((resolve,reject) => {
+              rejectPending = reject;
+              worker.onmessage = e => resolve(e.data);
+              worker.onerror = () => reject(Error('工作线程异常，请重试'));
+              worker.onmessageerror = () => reject(Error('读取处理结果失败，请重试'));
+              worker.postMessage({file:job.file,convert,target,gpu,...init});
+            });
+            if (!data.error && !data.release) return data;
+            // Wasm memory cannot shrink. Discard it after huge images or errors.
+            worker.terminate();
+            worker = null;
+            return data;
+          } catch (e) {
+            token.throwIfAborted();
+            worker?.terminate();
+            worker = null;
+            return {error:e.message || '处理失败'};
+          }
+        });
+      } finally {
+        token.removeEventListener('abort',cancel);
+        worker?.terminate();
+      }
+    }
+    function finish() {
+      running = false;
+      $('bar').hidden = $('cancel').hidden = true;
+      $('cancel').textContent = '停止处理';
+      const success = jobs.length-failures.size;
+      $('status').textContent = '已处理 '+success+' 张'+(failures.size ? '，失败 '+failures.size+' 张' : '');
+      if (success) {
+        $('ratio').textContent = '合计'+change(before,after);
+        $('ratio').classList.toggle('grew',after>before);
+        $('stats').textContent = mode+' · '+(elapsed/1000).toFixed(2)+' 秒'+concurrency()
+          +' · 原图 '+size(before)+' → 处理后 '+size(after)+' · 仅统计成功处理的图片';
+        // A failed or cancelled retry leaves the preview and existing ZIP intact.
+        if (success!==displayed) showResults(jobs.filter(job => job.blob));
+        displayed = success;
+      } else $('stats').textContent = '可单独重试，也可以批量重试失败的图片。';
+      refreshFailures();
+    }
+    async function runRetries() {
+      running = true;
+      const retryStart = performance.now();
+      const attempt = new AbortController();
+      controller.stopRetries = () => attempt.abort();
+      signal.addEventListener('abort',controller.stopRetries,{once:true});
+      $('cancel').textContent = '停止重试';
+      $('cancel').hidden = false;
+      $('download').disabled = true;
+      try {
+        await withWorker(attempt.signal,async process => {
+          while (pending.size) {
+            const job = pending.values().next().value;
+            failures.get(job).button.textContent = '重试中';
+            $('status').textContent = '正在重试 · 剩余 '+pending.size+' 张';
+            const data = await process(job);
+            attempt.signal.throwIfAborted();
+            pending.delete(job);
+            if (data.error) {
+              failures.get(job).attempts++;
+            } else {
+              failures.get(job).li.remove();
+              failures.delete(job);
+              remember(outputKey(job),data);
+            }
+            complete([job],data);
+            refreshFailures();
+          }
+        });
+      } catch (e) {
+        if (!attempt.signal.aborted) note(e.message);
+      } finally {
+        signal.removeEventListener('abort',controller.stopRetries);
+        controller.stopRetries = null;
+        if (!signal.aborted) {
+          for (const job of pending) {
+            const {button} = failures.get(job);
+            button.disabled = false;
+            button.textContent = '重试';
+          }
+          pending.clear();
+          elapsed += performance.now()-retryStart;
+          $('download').disabled = false;
+          finish();
+        }
+      }
+    }
+    await Promise.all(Array.from({length:count}, () => withWorker(signal,async process => {
+      while (next<queue.length) {
+        const {key,group} = queue[next++];
+        const data = await process(group[0]);
+        signal.throwIfAborted();
+        complete(group,data);
+        done += group.length;
+        if (!data.error) {
+          reused += group.length-1;
+          remember(key,data);
+        }
+        update();
+      }
+    })));
+    signal.throwIfAborted();
+    elapsed = performance.now()-started;
+    finish();
+    if (pending.size) await runRetries();
+  } catch (e) {
+    if (signal.aborted) return;
+    controller.abort();
+    $('cancel').hidden = true;
+    $('bar').hidden = true;
+    $('retry').hidden = false;
+    $('status').textContent = e.message;
+  }
+}
+$('pick').onclick = () => $('files').click();
+$('pickImages').onclick = () => $('images').click();
+$('images').onchange = $('files').onchange = e => {
+  const list = Array.from(e.target.files,file => ({file,path:file.webkitRelativePath || file.name}));
+  e.target.value = '';
+  if (list.length) run(() => list);
+};
+window.ondragover = e => {
+  e.preventDefault();
+  if (!scanning) $('drop').classList.add('over');
+};
+window.ondragleave = e => {
+  if (!e.relatedTarget) $('drop').classList.remove('over');
+};
+window.ondrop = e => {
+  e.preventDefault();
+  $('drop').classList.remove('over');
+  if (scanning) return;
+  // Request handles during the drop event, before the data store closes.
+  const pending = Array.from(e.dataTransfer.items, async item => {
+    const legacy = item.webkitGetAsEntry?.();
+    try { return await item.getAsFileSystemHandle?.() || legacy; }
+    catch { return legacy; }
+  });
+  run(async warnings => {
+    const entries = (await Promise.all(pending)).filter(Boolean);
+    if (!entries.length) throw Error('浏览器无法读取拖放内容，请点击「选择文件夹」');
+    const list = [];
+    for (const entry of entries) await walk(entry,'',list,warnings);
+    return list;
+  });
+};
+</script>
+</html>

@@ -15,6 +15,8 @@ use std::sync::{
 pub(super) struct Runtime {
     pub(super) name: String,
     scores: Vec<Mutex<Engine>>,
+    parallel_pixels: usize,
+    pub(super) global_bytes: u64,
     colors: Vec<Mutex<Engine>>,
     next_score: AtomicUsize,
     next_color: AtomicUsize,
@@ -69,11 +71,15 @@ impl Runtime {
             colors.extend((0..count).map_while(|_| engine().ok()));
             scores.extend((1..count).map_while(|_| engine().ok()));
         }
-        Ok(Self { name: device.name()?, scores, colors, next_score: AtomicUsize::new(0), next_color: AtomicUsize::new(0) })
+        // Budget 256 bytes per pixel per lane for scratch and reference
+        // pyramids. Leave half of device memory for other work.
+        let global_bytes = device.global_mem_size().unwrap_or(0);
+        let parallel_pixels = (global_bytes / (512 * scores.len() as u64)) as usize;
+        Ok(Self { name: device.name()?, scores, parallel_pixels, global_bytes, colors, next_score: AtomicUsize::new(0), next_color: AtomicUsize::new(0) })
     }
 
     pub(super) fn score(&self, n: usize) -> &Mutex<Engine> {
-        if n > crate::par::WORKING_PIXELS {
+        if n > self.parallel_pixels {
             return &self.scores[0];
         }
         &self.scores[self.next_score.fetch_add(1, Ordering::Relaxed) % self.scores.len()]

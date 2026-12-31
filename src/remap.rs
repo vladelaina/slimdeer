@@ -80,9 +80,9 @@ pub fn remap(pixels: &[RGBA], w: usize, h: usize, palette: &[RGBA], dither: f32,
         }
         return out;
     }
-    // Prepared maps come from opaque stills. With opaque entries too,
+    // Only opaque sources can share both backgrounds. With opaque entries too,
     // the error over both backgrounds is identical, including in gradients.
-    if prepared.is_some() && palette.iter().all(|p| p.a == 255) {
+    if prepared.is_some() && maps.opaque && palette.iter().all(|p| p.a == 255) {
         diffuse::<3>(pixels, w, &pal, &nearest, maps, dither, &mut out);
     } else {
         diffuse::<DIM>(pixels, w, &pal, &nearest, maps, dither, &mut out);

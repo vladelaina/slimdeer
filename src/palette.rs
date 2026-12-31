@@ -46,10 +46,18 @@ pub const PLAIN: Quantizer = Quantizer { rounds: 5, feedback: None };
 
 impl Quantizer {
     /// Palette of at most `colors` entries.
-    pub fn palette(&self, pixels: &[RGBA], w: usize, h: usize, colors: u32, prepared: Option<&Prepared>, device: Device) -> Result<Vec<RGBA>, Error> {
+    pub fn palette(
+        &self,
+        pixels: &[RGBA],
+        (w, h): (usize, usize),
+        colors: u32,
+        prepared: Option<&Prepared>,
+        maps: Option<&crate::remap::Prepared>,
+        device: Device,
+    ) -> Result<Vec<RGBA>, Error> {
         let mut palette = build(pixels, None, colors as usize, self.rounds, prepared, device)?;
         if let Some(gain) = self.feedback {
-            let indices = crate::remap::remap(pixels, w, h, &palette, 0.0, prepared.map(|p| &p.maps));
+            let indices = crate::remap::remap(pixels, w, h, &palette, 0.0, prepared.map(|p| &p.maps).or(maps));
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             if gain == 1.0 && device == Device::Gpu {
                 if let Some(cache) = prepared {

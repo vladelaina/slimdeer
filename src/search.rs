@@ -77,7 +77,8 @@ const PREVIEW_MARGIN: f64 = 2.0;
 pub(crate) const AUTO_CAP: f64 = 90.0;
 /// Above this many scored pixels the reference keeps only the source between checks (fast-ssim2's
 /// lean reference): about half the memory at the peak, slower checks, the same scores. It is what
-/// lets wasm32's 4 GB hold images of 40 MP (web/worker.js).
+/// lets wasm32's 4 GB hold ordinary large images. Above LARGE_IMAGE_PIXELS
+/// even this path can exhaust the Wasm heap, so compare in overlapping strips.
 const LEAN_PIXELS: usize = 8_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -275,6 +276,10 @@ pub struct Scorer {
 
 enum Reference {
     Cpu(Ssimulacra2Reference),
+    Strips {
+        source: Vec<u8>,
+        opaque: bool,
+    },
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     Gpu(crate::gpu::Reference),
 }
@@ -298,6 +303,7 @@ impl Scorer {
         let (sw, sh) = (w * factor, h * factor);
         let lean = lean || sw * sh > LEAN_PIXELS;
         let reference = match device {
+            Device::Cpu if sw * sh > crate::batch::LARGE_IMAGE_PIXELS => Reference::Strips { source: bytes.into_owned(), opaque },
             Device::Cpu => Reference::Cpu(reference_of(&slice(&bytes, sw, sh, opaque)?, lean)?),
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             Device::Gpu => Reference::Gpu(crate::gpu::Reference::new(&bytes, sw, sh, opaque)?),
@@ -314,6 +320,21 @@ impl Scorer {
 
     pub fn score(&self, distorted: &[RGBA]) -> Result<f64, BoxError> {
         self.compare(distorted, is_opaque(distorted))
+    }
+
+    #[cfg(any(feature = "jpeg", feature = "webp"))]
+    pub(crate) fn score_opaque(&self, distorted: &[RGBA]) -> Result<f64, BoxError> {
+        debug_assert!(is_opaque(distorted));
+        self.compare(distorted, true)
+    }
+
+    #[cfg(feature = "jpeg")]
+    pub(crate) fn uses_gpu(&self) -> bool {
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        if matches!(self.reference.as_ref(), Reference::Gpu(_)) {
+            return true;
+        }
+        false
     }
 
     fn direct_rgb(&self) -> Option<&Ssimulacra2Reference> {
@@ -347,6 +368,13 @@ impl Scorer {
         }
         let reference = match self.reference.as_ref() {
             Reference::Cpu(reference) => reference,
+            Reference::Strips { source, opaque: original_opaque } => {
+                // Keep all pixels and the requested quality target. The halo
+                // warms up the filter on both sides of an interior boundary.
+                let config = ssim_config().with_strip(fast_ssim2::StripConfig::new(384).with_halo_rows(192));
+                let bytes = enlarged_bytes(distorted, self.w, self.h, self.factor);
+                return Ok(fast_ssim2::compute_ssimulacra2_with_config(&slice(source, w, h, *original_opaque)?, &slice(&bytes, w, h, opaque)?, &config)?);
+            }
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             Reference::Gpu(gpu) => return gpu.compare(&enlarged_bytes(distorted, self.w, self.h, self.factor), opaque, None),
         };
@@ -688,6 +716,9 @@ struct Search<'p> {
     opaque: bool,
     reference: Option<Scorer>,
     prepared: Option<Arc<palette::Prepared>>,
+    // Grids ineligible for the full opaque palette cache can still share
+    // source colors, edges and dither masks between remapping passes.
+    maps: Option<Arc<crate::remap::Prepared>>,
     use_wu: bool,
     /// Results from WebP's first pass or speculative Wu searches. Only move
     /// requested keys into evaluations, keeping selection and counts local.
@@ -720,6 +751,7 @@ impl<'p> Search<'p> {
             opaque: is_opaque(pixels),
             reference: None,
             prepared: None,
+            maps: None,
             previous: HashMap::new(),
             frame_references: Vec::new(),
             frame_scores: Vec::new(),
@@ -1017,12 +1049,12 @@ impl<'p> Search<'p> {
         let all_h = self.h * self.frames;
         if !self.palettes.contains_key(&palette_key) {
             let palette = match variant.source {
-                Source::Search => palette::SEARCH.palette(self.pixels, self.w, all_h, colors, prepared, self.device)?,
-                Source::Plain => palette::PLAIN.palette(self.pixels, self.w, all_h, colors, prepared, self.device)?,
+                Source::Search => palette::SEARCH.palette(self.pixels, (self.w, all_h), colors, prepared, self.maps.as_deref(), self.device)?,
+                Source::Plain => palette::PLAIN.palette(self.pixels, (self.w, all_h), colors, prepared, None, self.device)?,
                 Source::Refined => {
                     let base = match self.palettes.get(&(colors, Source::Plain)) {
                         Some(palette) => palette.clone(),
-                        None => palette::PLAIN.palette(self.pixels, self.w, all_h, colors, prepared, self.device)?,
+                        None => palette::PLAIN.palette(self.pixels, (self.w, all_h), colors, prepared, None, self.device)?,
                     };
                     refine_palette(self.pixels, &base, REFINE_ITERATIONS, REFINE_POWER)
                 }
@@ -1054,7 +1086,8 @@ impl<'p> Search<'p> {
     fn remapped(&self, palette: &[RGBA], variant: Variant) -> Vec<u8> {
         let (w, h, n) = (self.w, self.h, self.w * self.h);
         let one = |frame: &[RGBA]| {
-            let mut indices = remap(frame, w, h, palette, variant.dither as f32 / 100.0, self.prepared.as_ref().map(|p| &p.maps));
+            let maps = self.prepared.as_ref().map(|p| &p.maps).or(self.maps.as_deref());
+            let mut indices = remap(frame, w, h, palette, variant.dither as f32 / 100.0, maps);
             if let Some(delta) = variant.rdo {
                 prefer_neighbours(frame, palette, &mut indices, w, delta);
             }

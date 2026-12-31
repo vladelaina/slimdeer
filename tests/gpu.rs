@@ -45,6 +45,22 @@ fn gpu_scores_match_cpu_for_odd_sizes_enlargement_padding_and_alpha() {
 
 #[test]
 #[ignore = "requires OpenCL GPU"]
+fn streamed_gpu_channels_match_whole_image_scores() {
+    // Just above the switch to one channel per pass, including odd rows/columns.
+    let (w, h) = (3201, 2501);
+    let mut image = pixels(w, h, false);
+    let gpu = Scorer::on_device(&image, w, h, Device::Gpu).unwrap();
+    let cpu = Scorer::new(&image, w, h).unwrap();
+    for pixel in &mut image {
+        pixel.b &= 0xf8;
+    }
+    let expected = cpu.score(&image).unwrap();
+    let actual = gpu.score(&image).unwrap();
+    assert!((expected - actual).abs() < 1e-6, "{expected} vs {actual}");
+}
+
+#[test]
+#[ignore = "requires OpenCL GPU"]
 fn opaque_palette_search_matches_cpu() {
     // The histogram is large enough to exercise GPU k-means.
     let (w, h) = (267, 143);

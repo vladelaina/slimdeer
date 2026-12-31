@@ -9,30 +9,45 @@ pub const MAX_FILES: usize = 3;
 /// Bound compressed data too, including profiles and ancillary chunks.
 pub const MAX_BYTES: usize = 12 * 1024 * 1024;
 
+/// Upper bound imposed by the scoring library, including padding for narrow images.
+pub const MAX_SCORING_PIXELS: usize = fast_ssim2::MAX_IMAGE_PIXELS;
+
+/// Schedule very large images separately and use bounded CPU scoring buffers.
+pub const LARGE_IMAGE_PIXELS: usize = 40_000_000;
+
 /// Accept bounded JPEGs, still WebPs and still PNGs. A failed header check sends the
 /// input to the ordinary sequential decoder for its normal diagnostics.
 pub fn eligible(input: &[u8]) -> bool {
-    if input.len() > MAX_BYTES {
-        return false;
-    }
+    input.len() <= MAX_BYTES && still_pixels(input).is_some_and(|n| n <= par::WORKING_PIXELS)
+}
+
+/// Estimate working space without decoding. Animations and unrecognized
+/// headers return None so a scheduler can run them exclusively.
+pub fn still_pixels(input: &[u8]) -> Option<usize> {
+    dimensions(input).and_then(pixels).filter(|_| !apng::is_animated(input))
+}
+
+/// Canvas dimensions for bounding native requests before decoding. For
+/// animated PNGs these are the canvas dimensions, not a sum over frames.
+pub fn dimensions(input: &[u8]) -> Option<(usize, usize)> {
     #[cfg(feature = "jpeg")]
     if crate::jpeg::is_jpeg(input) {
-        return crate::jpeg::dimensions(input).is_some_and(|(w, h)| small(w, h));
+        return crate::jpeg::dimensions(input);
     }
     #[cfg(feature = "webp")]
     if crate::webp::is_webp(input) {
-        return libwebp::still_dimensions(input).is_some_and(|(w, h)| small(w, h));
+        return libwebp::still_dimensions(input);
     }
     if input.len() < 33 || !input.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
-        return false;
+        return None;
     }
     let w = u32::from_be_bytes(input[16..20].try_into().unwrap()) as usize;
     let h = u32::from_be_bytes(input[20..24].try_into().unwrap()) as usize;
-    small(w, h) && !apng::is_animated(input)
+    Some((w, h))
 }
 
-fn small(w: usize, h: usize) -> bool {
-    (1..=par::WORKING_PIXELS).contains(&w.saturating_mul(h))
+fn pixels((w, h): (usize, usize)) -> Option<usize> {
+    w.checked_mul(h).filter(|&n| n > 0)
 }
 
 /// Process PNG, JPEG or WebP output in input order. Use the ordinary
