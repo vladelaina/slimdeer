@@ -7,7 +7,7 @@
 use std::{env, fs, process};
 
 use exoquant::{ditherer, optimizer, Remapper, SimpleColorSpace};
-use slimdeer::{codec, RGBA};
+use vlcom::{codec, RGBA};
 
 type Error = Box<dyn std::error::Error>;
 

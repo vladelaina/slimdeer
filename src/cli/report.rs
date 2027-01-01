@@ -1,4 +1,4 @@
-//! What slimdeer says about a file: -v's line, --json's report, and errors as people say them.
+//! What vlcom says about a file: -v's line, --json's report, and errors as people say them.
 
 use std::io;
 

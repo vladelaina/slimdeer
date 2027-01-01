@@ -1,4 +1,4 @@
-//! libwebp 1.6.0 (libwebp/, BSD-3-Clause) for slimdeer: RGBA to lossy or lossless WebP, and WebP
+//! libwebp 1.6.0 (libwebp/, BSD-3-Clause) for vlcom: RGBA to lossy or lossless WebP, and WebP
 //! back to RGBA as browsers decode it. Built the same way on every target (build.rs), so the
 //! command line and the browser build write the same bytes; the C library functions that would
 //! differ between targets are here, below.
@@ -6,14 +6,14 @@
 use std::ffi::{c_int, c_void};
 
 // the C library functions libwebp calls, the same on every target
-use slimdeer_clib as _;
+use vlcom_clib as _;
 use std::fmt;
 
 // Queried once per filter search. Rust's cached feature check also checks
 // that the OS saves the YMM registers. Other targets build scalar C only.
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
-extern "C" fn slimdeer_webp_has_avx2() -> c_int {
+extern "C" fn vlcom_webp_has_avx2() -> c_int {
     is_x86_feature_detected!("avx2").into()
 }
 
@@ -71,7 +71,7 @@ pub struct Decoded {
     pub height: usize,
 }
 
-/// Mirrors SlimdeerWebpOptions in glue/slimdeer_webp.c.
+/// Mirrors vlcomWebpOptions in glue/vlcom_webp.c.
 #[repr(C)]
 struct Options {
     lossless: c_int,
@@ -93,29 +93,29 @@ struct Options {
     near_lossless: c_int,
 }
 
-/// A setting for the glue: libwebp's default is -1 (glue/slimdeer_webp.c).
+/// A setting for the glue: libwebp's default is -1 (glue/vlcom_webp.c).
 fn or_default<T: Into<c_int>>(value: Option<T>) -> c_int {
     value.map_or(-1, Into::into)
 }
 
 extern "C" {
-    fn slimdeer_webp_source_new(rgba: *const u8, width: c_int, height: c_int, sharp_yuv: c_int, error: *mut c_int) -> *mut c_void;
-    fn slimdeer_webp_filter_pair(source: *const c_void, options: *const Options, files: *mut *mut u8, sizes: *mut usize) -> c_int;
-    fn slimdeer_webp_source_encode(source: *const c_void, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
-    fn slimdeer_alpha_filters(source: *const c_void, filtering: c_int, effort: c_int) -> u32;
-    fn slimdeer_alpha_trial(source: *const c_void, filter: c_int, effort: c_int, out: *mut *mut u8) -> usize;
-    fn slimdeer_webp_source_free(source: *mut c_void);
-    fn slimdeer_webp_encode(rgba: *const u8, width: c_int, height: c_int, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
-    fn slimdeer_webp_still_size(data: *const u8, size: usize, width: *mut c_int, height: *mut c_int) -> c_int;
-    fn slimdeer_webp_decode(data: *const u8, size: usize, width: *mut c_int, height: *mut c_int) -> *mut u8;
-    fn slimdeer_webp_free(pointer: *mut c_void);
+    fn vlcom_webp_source_new(rgba: *const u8, width: c_int, height: c_int, sharp_yuv: c_int, error: *mut c_int) -> *mut c_void;
+    fn vlcom_webp_filter_pair(source: *const c_void, options: *const Options, files: *mut *mut u8, sizes: *mut usize) -> c_int;
+    fn vlcom_webp_source_encode(source: *const c_void, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
+    fn vlcom_alpha_filters(source: *const c_void, filtering: c_int, effort: c_int) -> u32;
+    fn vlcom_alpha_trial(source: *const c_void, filter: c_int, effort: c_int, out: *mut *mut u8) -> usize;
+    fn vlcom_webp_source_free(source: *mut c_void);
+    fn vlcom_webp_encode(rgba: *const u8, width: c_int, height: c_int, options: *const Options, out: *mut *mut u8, error: *mut c_int) -> usize;
+    fn vlcom_webp_still_size(data: *const u8, size: usize, width: *mut c_int, height: *mut c_int) -> c_int;
+    fn vlcom_webp_decode(data: *const u8, size: usize, width: *mut c_int, height: *mut c_int) -> *mut u8;
+    fn vlcom_webp_free(pointer: *mut c_void);
 }
 
 /// Header dimensions for scheduling still WebPs. The decoder validates the full file.
 pub fn still_dimensions(webp: &[u8]) -> Option<(usize, usize)> {
     let (mut width, mut height) = (0, 0);
     // SAFETY: libwebp reads at most the slice and writes two local integers.
-    let ok = unsafe { slimdeer_webp_still_size(webp.as_ptr(), webp.len(), &mut width, &mut height) };
+    let ok = unsafe { vlcom_webp_still_size(webp.as_ptr(), webp.len(), &mut width, &mut height) };
     (ok != 0).then_some((width as usize, height as usize))
 }
 
@@ -144,7 +144,7 @@ impl Source {
         warm_up();
         let mut error = 0;
         // SAFETY: rgba holds width * height * 4 bytes (checked)
-        let picture = unsafe { slimdeer_webp_source_new(rgba.as_ptr(), width as c_int, height as c_int, sharp_yuv as c_int, &mut error) };
+        let picture = unsafe { vlcom_webp_source_new(rgba.as_ptr(), width as c_int, height as c_int, sharp_yuv as c_int, &mut error) };
         if picture.is_null() {
             return Err(Error(encode_error(error)));
         }
@@ -154,7 +154,7 @@ impl Source {
     /// Lossless ALPH prediction filters in libwebp's trial order.
     pub fn alpha_filters(&self, filtering: u8, effort: u8) -> Vec<u8> {
         // SAFETY: self owns the immutable picture. Source::new warmed up DSP.
-        let mask = unsafe { slimdeer_alpha_filters(self.picture, filtering.into(), effort.into()) };
+        let mask = unsafe { vlcom_alpha_filters(self.picture, filtering.into(), effort.into()) };
         (0..4).filter(|i| mask & (1 << i) != 0).collect()
     }
 
@@ -164,7 +164,7 @@ impl Source {
         // SAFETY: the filter reads a live picture and owns its temporary
         // buffers. A successful call transfers a WebPFree-compatible buffer.
         unsafe {
-            let size = slimdeer_alpha_trial(self.picture, filter.into(), effort.into(), &mut out);
+            let size = vlcom_alpha_trial(self.picture, filter.into(), effort.into(), &mut out);
             take(out, size, 1).ok()
         }
     }
@@ -181,7 +181,7 @@ impl Source {
         // SAFETY: C copies the live source and returns two owned allocations
         // only on success. Both are consumed before propagating any error.
         unsafe {
-            if slimdeer_webp_filter_pair(self.picture, &lossy_options(settings), files.as_mut_ptr(), sizes.as_mut_ptr()) == 0 {
+            if vlcom_webp_filter_pair(self.picture, &lossy_options(settings), files.as_mut_ptr(), sizes.as_mut_ptr()) == 0 {
                 return None;
             }
             let a = take(files[0], sizes[0], 0);
@@ -198,7 +198,7 @@ impl Source {
         let (mut out, mut error) = (std::ptr::null_mut(), 0);
         // SAFETY: the picture is alive while self is; `out` as in `encode`
         unsafe {
-            let size = slimdeer_webp_source_encode(self.picture, &lossy_options(settings), &mut out, &mut error);
+            let size = vlcom_webp_source_encode(self.picture, &lossy_options(settings), &mut out, &mut error);
             take(out, size, error)
         }
     }
@@ -206,8 +206,8 @@ impl Source {
 
 impl Drop for Source {
     fn drop(&mut self) {
-        // SAFETY: allocated by slimdeer_webp_source_new, freed once
-        unsafe { slimdeer_webp_source_free(self.picture) }
+        // SAFETY: allocated by vlcom_webp_source_new, freed once
+        unsafe { vlcom_webp_source_free(self.picture) }
     }
 }
 
@@ -309,7 +309,7 @@ fn encode(rgba: &[u8], width: usize, height: usize, options: &Options) -> Result
     let (mut out, mut error) = (std::ptr::null_mut(), 0);
     // SAFETY: rgba holds width * height * 4 bytes (checked above)
     unsafe {
-        let size = slimdeer_webp_encode(rgba.as_ptr(), width as c_int, height as c_int, options, &mut out, &mut error);
+        let size = vlcom_webp_encode(rgba.as_ptr(), width as c_int, height as c_int, options, &mut out, &mut error);
         take(out, size, error)
     }
 }
@@ -324,7 +324,7 @@ unsafe fn take(out: *mut u8, size: usize, error: c_int) -> Result<Vec<u8>, Error
         return Err(Error(encode_error(error)));
     }
     let file = std::slice::from_raw_parts(out, size).to_vec();
-    slimdeer_webp_free(out.cast());
+    vlcom_webp_free(out.cast());
     Ok(file)
 }
 
@@ -369,12 +369,12 @@ fn with_decoded_pixels<T>(webp: &[u8], use_pixels: impl FnOnce(&[u8], usize, usi
     impl Drop for Pixels {
         fn drop(&mut self) {
             // SAFETY: the only owner of a non-null WebPDecodeRGBA allocation.
-            unsafe { slimdeer_webp_free(self.0.cast()) }
+            unsafe { vlcom_webp_free(self.0.cast()) }
         }
     }
     let (mut width, mut height) = (0, 0);
     // SAFETY: libwebp reads the input slice and writes two local integers.
-    let pixels = unsafe { slimdeer_webp_decode(webp.as_ptr(), webp.len(), &mut width, &mut height) };
+    let pixels = unsafe { vlcom_webp_decode(webp.as_ptr(), webp.len(), &mut width, &mut height) };
     if pixels.is_null() {
         return Err(Error("not a WebP file libwebp can decode".into()));
     }

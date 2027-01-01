@@ -1,4 +1,4 @@
-// slimdeer's entry points into libwebp. They take plain values rather than libwebp's structs, so
+// vlcom's entry points into libwebp. They take plain values rather than libwebp's structs, so
 // the Rust side (src/lib.rs) declares no struct layouts of libwebp's.
 
 #include <string.h>
@@ -27,10 +27,10 @@ typedef struct {
   int autofilter;         // lossy: 0-1
   int preprocessing;      // lossy: 0-7
   int near_lossless;      // lossless: 0-100, 100 is off
-} SlimdeerWebpOptions;
+} vlcomWebpOptions;
 
 // A WebPConfig from the options; 0 if libwebp rejects them.
-static int Configure(WebPConfig* config, const SlimdeerWebpOptions* options) {
+static int Configure(WebPConfig* config, const vlcomWebpOptions* options) {
   if (!WebPConfigInit(config)) return 0;
   if (options->lossless) {
     if (!WebPConfigLosslessPreset(config, options->level)) return 0;
@@ -55,7 +55,7 @@ static int Configure(WebPConfig* config, const SlimdeerWebpOptions* options) {
   return WebPValidateConfig(config);
 }
 
-// Encodes `picture` (freeing it) into memory; see slimdeer_webp_encode.
+// Encodes `picture` (freeing it) into memory; see vlcom_webp_encode.
 static size_t Encode(const WebPConfig* config, WebPPicture* picture,
                      WebPMemoryWriter* writer, uint8_t** out, int* error) {
   WebPMemoryWriterInit(writer);
@@ -73,9 +73,9 @@ static size_t Encode(const WebPConfig* config, WebPPicture* picture,
 }
 
 // Encodes `rgba` (width * 4 bytes a row). Returns the file's size and points `*out` at it (to free
-// with slimdeer_webp_free), or returns 0 and sets `*error` to a WebPEncodingError (-1: bad options).
-size_t slimdeer_webp_encode(const uint8_t* rgba, int width, int height,
-                           const SlimdeerWebpOptions* options, uint8_t** out,
+// with vlcom_webp_free), or returns 0 and sets `*error` to a WebPEncodingError (-1: bad options).
+size_t vlcom_webp_encode(const uint8_t* rgba, int width, int height,
+                           const vlcomWebpOptions* options, uint8_t** out,
                            int* error) {
   WebPConfig config;
   WebPPicture picture;
@@ -98,11 +98,11 @@ size_t slimdeer_webp_encode(const uint8_t* rgba, int width, int height,
   return Encode(&config, &picture, &writer, out, error);
 }
 
-// An image converted to YUV once, for any number of lossy encodes (slimdeer_webp_source_encode):
+// An image converted to YUV once, for any number of lossy encodes (vlcom_webp_source_encode):
 // WebPEncode converts a picture that has no YUV samples yet, then works on its YUV samples alone, so
 // encoding a copy of this one is the same as encoding the RGBA with the same conversion. NULL on
 // failure, with `*error` set.
-WebPPicture* slimdeer_webp_source_new(const uint8_t* rgba, int width, int height,
+WebPPicture* vlcom_webp_source_new(const uint8_t* rgba, int width, int height,
                                      int sharp_yuv, int* error) {
   WebPPicture picture;
   WebPPicture* source = (WebPPicture*)WebPMalloc(sizeof(*source));
@@ -115,7 +115,7 @@ WebPPicture* slimdeer_webp_source_new(const uint8_t* rgba, int width, int height
   picture.use_argb = 1;
   picture.width = width;
   picture.height = height;
-  // as WebPEncode converts it (no dithering: slimdeer sets no preprocessing)
+  // as WebPEncode converts it (no dithering: vlcom sets no preprocessing)
   if (!WebPPictureImportRGBA(&picture, rgba, width * 4) ||
       !(sharp_yuv ? WebPPictureSharpARGBToYUVA(&picture)
                   : WebPPictureARGBToYUVADithered(&picture, WEBP_YUV420, 0.f)) ||
@@ -129,10 +129,10 @@ WebPPicture* slimdeer_webp_source_new(const uint8_t* rgba, int width, int height
   return source;
 }
 
-// slimdeer_webp_encode for a source's picture (lossy only; `options->sharp_yuv` must be the
+// vlcom_webp_encode for a source's picture (lossy only; `options->sharp_yuv` must be the
 // source's). Safe to call from several threads at once on one source: it is only read.
-size_t slimdeer_webp_source_encode(const WebPPicture* source,
-                                  const SlimdeerWebpOptions* options, uint8_t** out,
+size_t vlcom_webp_source_encode(const WebPPicture* source,
+                                  const vlcomWebpOptions* options, uint8_t** out,
                                   int* error) {
   WebPConfig config;
   WebPPicture picture;
@@ -151,8 +151,8 @@ size_t slimdeer_webp_source_encode(const WebPPicture* source,
 }
 
 // Return both files or neither. Each invocation owns its picture and writers.
-int slimdeer_webp_filter_pair(const WebPPicture* source,
-                              const SlimdeerWebpOptions* options,
+int vlcom_webp_filter_pair(const WebPPicture* source,
+                              const vlcomWebpOptions* options,
                               uint8_t** files, size_t* sizes) {
   WebPConfig config;
   WebPPicture picture;
@@ -179,13 +179,13 @@ int slimdeer_webp_filter_pair(const WebPPicture* source,
   return 1;
 }
 
-void slimdeer_webp_source_free(WebPPicture* source) {
+void vlcom_webp_source_free(WebPPicture* source) {
   WebPPictureFree(source);
   WebPFree(source);
 }
 
 // Read the same bitstream header as the decoder, without allocating pixels.
-int slimdeer_webp_still_size(const uint8_t* data, size_t size, int* width,
+int vlcom_webp_still_size(const uint8_t* data, size_t size, int* width,
                              int* height) {
   WebPBitstreamFeatures features;
   if (WebPGetFeatures(data, size, &features) != VP8_STATUS_OK ||
@@ -198,10 +198,10 @@ int slimdeer_webp_still_size(const uint8_t* data, size_t size, int* width,
 }
 
 // A WebP file as RGBA (width * 4 bytes a row, fancy upsampling as browsers decode it), to free with
-// slimdeer_webp_free; NULL if it can't be decoded.
-uint8_t* slimdeer_webp_decode(const uint8_t* data, size_t size, int* width,
+// vlcom_webp_free; NULL if it can't be decoded.
+uint8_t* vlcom_webp_decode(const uint8_t* data, size_t size, int* width,
                              int* height) {
   return WebPDecodeRGBA(data, size, width, height);
 }
 
-void slimdeer_webp_free(void* pointer) { WebPFree(pointer); }
+void vlcom_webp_free(void* pointer) { WebPFree(pointer); }

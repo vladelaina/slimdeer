@@ -19,7 +19,7 @@ fn directory() -> Option<PathBuf> {
     let root = env::home_dir()?.join("Library/Caches");
     #[cfg(not(any(windows, target_os = "macos")))]
     let root = env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| Some(env::home_dir()?.join(".cache")))?;
-    root.is_absolute().then(|| root.join("slimdeer/opencl"))
+    root.is_absolute().then(|| root.join("vlcom/opencl"))
 }
 
 fn key(device: &Device, options: &str) -> Option<u64> {

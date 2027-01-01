@@ -1,12 +1,12 @@
 [package]
-name = "slimdeer-desktop"
+name = "vlcom-desktop"
 version = "0.1.0"
 edition = "2021"
 publish = false
 license = "MIT"
 
 [dependencies]
-slimdeer = { path = "../..", default-features = false, features = ["parallel", "gpu", "webp", "jpeg", "oxipng"] }
+vlcom = { path = "../..", default-features = false, features = ["parallel", "gpu", "webp", "jpeg", "oxipng"] }
 tiny_http = { version = "0.12", default-features = false }
 rayon = "1"
 mimalloc = { version = "0.1.52", default-features = false }

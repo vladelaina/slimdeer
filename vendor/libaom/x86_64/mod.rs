@@ -25,7 +25,7 @@ pub fn config(generic: &Path) -> PathBuf {
     for flag in ["AOM_ARCH_X86_64", "HAVE_SSE2", "HAVE_SSSE3", "HAVE_SSE4_1", "HAVE_AVX", "HAVE_AVX2", "CONFIG_EXCLUDE_SIMD_MISMATCH"] {
         let line = format!("#define {flag} 0");
         assert!(config.contains(&line));
-        config = config.replace(&line, &format!("#ifdef SLIMDEER_AOM_SIMD\n#define {flag} 1\n#else\n{line}\n#endif"));
+        config = config.replace(&line, &format!("#ifdef vlcom_AOM_SIMD\n#define {flag} 1\n#else\n{line}\n#endif"));
     }
     fs::write(dir.join("aom_config.h"), config).unwrap();
     out
@@ -56,5 +56,5 @@ fn dispatch(header: &str, kernels: &mut BTreeMap<&str, &str>) -> String {
     }
     let init = "static void setup_rtcd_internal(void)\n{\n";
     assert!(result.contains(init));
-    result.replace(init, &format!("extern int slimdeer_aom_has_avx2(void);\n{init}  const int simd = slimdeer_aom_has_avx2();\n{setup}"))
+    result.replace(init, &format!("extern int vlcom_aom_has_avx2(void);\n{init}  const int simd = vlcom_aom_has_avx2();\n{setup}"))
 }

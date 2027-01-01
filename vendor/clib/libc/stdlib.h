@@ -1,7 +1,7 @@
-// slimdeer: wasm32 has no C library. The allocator is Rust's (src/lib.rs); abort, exit, getenv, abs,
-// llabs, strtol, strtoul and rand are in libc.c; qsort goes to slimdeer_qsort (include/slimdeer_clib.h).
-#ifndef SLIMDEER_STDLIB_H_
-#define SLIMDEER_STDLIB_H_
+// vlcom: wasm32 has no C library. The allocator is Rust's (src/lib.rs); abort, exit, getenv, abs,
+// llabs, strtol, strtoul and rand are in libc.c; qsort goes to vlcom_qsort (include/vlcom_clib.h).
+#ifndef vlcom_STDLIB_H_
+#define vlcom_STDLIB_H_
 #include <stddef.h>
 void* malloc(size_t size);
 void* calloc(size_t count, size_t size);

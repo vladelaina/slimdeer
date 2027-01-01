@@ -1,12 +1,12 @@
-//! slimdeer on the command line, writing the same files as the browser build (web/):
+//! vlcom on the command line, writing the same files as the browser build (web/):
 //!
-//!   slimdeer [OPTIONS] FILE...     (HELP below)
+//!   vlcom [OPTIONS] FILE...     (HELP below)
 //!
 //! Each FILE, a PNG, JPEG or still WebP, comes out smaller at a quality picked for it, next to it as
 //! NAME.min.EXT, in a folder with -d, or where -o says. With -r a FILE that is a folder stands for
 //! the images in it and below it, and -d's folder gets a copy of its layout. Like cp and pngquant, it says nothing unless
 //! something goes wrong: -v says what each file came to (on stderr), --json prints each file's
-//! report (on stdout, one a line). A file that fails doesn't stop the others; slimdeer then exits 1,
+//! report (on stdout, one a line). A file that fails doesn't stop the others; vlcom then exits 1,
 //! and 2 on a command it can't run. A name it makes up never replaces an input; -o can.
 //!
 //! A PNG comes out as the smallest palette PNG that keeps its quality as SSIMULACRA2 measures it: a
@@ -16,7 +16,7 @@
 //! "frames", and its score is the worst frame's).
 //!
 //! A JPEG comes out as a JPEG: re-encoded at the lowest quality that keeps the target, never bigger
-//! than the input (slimdeer::jpeg). Automatic quality there is about TinyPNG's JPEG's, which goes by
+//! than the input (vlcom::jpeg). Automatic quality there is about TinyPNG's JPEG's, which goes by
 //! the photo's size (see jpeg.rs). Its report gives the quality, score and searches; the ICC profile
 //! (unless sRGB's) and the EXIF orientation stay, the rest of EXIF goes. As WebP it comes out as
 //! lossy WebP, turned as its orientation says (webp.rs).
@@ -35,19 +35,19 @@
 //!   --webp-large-alpha-effort N: the lossy candidates' settings;
 //!   --webp-lossless-level N: also a slower lossless level where lossless may win;
 //!   --webp-reference Q|none: automatic quality's reference lossy quality (see webp.rs)
-//!   (slimdeer::WebpOptions).
+//!   (vlcom::WebpOptions).
 //! --preview-pixels N: images over N pixels are searched on a downscaled preview, then checked at
-//!   full size (default slimdeer::PREVIEW_PIXELS, as in the browser). 0 searches at full size: about
+//!   full size (default vlcom::PREVIEW_PIXELS, as in the browser). 0 searches at full size: about
 //!   1% smaller files, several times slower on large images.
 //! --variants SPEC: the remapping variants tried at each palette size, e.g. 50,0,0r2,w0 (the
 //!   default; see search::parse_variants).
 //!
 //! Two helpers for bench/bench.py:
-//!   slimdeer IN.png --score OTHER           SSIMULACRA2 of OTHER (PNG, WebP or JPEG) against IN, as
+//!   vlcom IN.png --score OTHER           SSIMULACRA2 of OTHER (PNG, WebP or JPEG) against IN, as
 //!                                           the search scores; for an animated IN, the worst frame's,
 //!                                           each against the frame OTHER shows at that time (in the
 //!                                           help too)
-//!   slimdeer IN.png -o OUT.png --upscale K  nearest-neighbour K× enlargement, written as RGBA
+//!   vlcom IN.png -o OUT.png --upscale K  nearest-neighbour K× enlargement, written as RGBA
 //!
 //! The parts are in cli/: the options (args.rs), which files and where their outputs go (files.rs),
 //! running a command (run.rs), the encoders (encode.rs), what it says (report.rs) and the helpers

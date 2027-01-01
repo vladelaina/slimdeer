@@ -1,6 +1,6 @@
 // Exact filter-search scores. Keep the scalar order of addition in GetMBSSIM.
-#ifndef SLIMDEER_FILTER_SSIM_AVX2_H_
-#define SLIMDEER_FILTER_SSIM_AVX2_H_
+#ifndef vlcom_FILTER_SSIM_AVX2_H_
+#define vlcom_FILTER_SSIM_AVX2_H_
 
 #include <immintrin.h>
 
@@ -132,4 +132,4 @@ static FILTER_AVX2 void ScorePlaneAVX2(const uint8_t* a, const uint8_t* b,
 }
 
 #undef FILTER_AVX2
-#endif  // SLIMDEER_FILTER_SSIM_AVX2_H_
+#endif  // vlcom_FILTER_SSIM_AVX2_H_

@@ -86,7 +86,7 @@ pub fn decode(bytes: &[u8]) -> Result<Photo, Error> {
     let gray = output == ColorSpace::Luma;
     let icc = decoder.icc_profile();
     let orientation = decoder.exif().and_then(|exif| exif_orientation(exif)).unwrap_or(1);
-    let (width, height) = decoder.dimensions().ok_or("not a JPEG slimdeer can read")?;
+    let (width, height) = decoder.dimensions().ok_or("not a JPEG vlcom can read")?;
     let options = decoder.options().jpeg_set_out_colorspace(output);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     let pixels = if output == ColorSpace::RGBA {
@@ -112,7 +112,7 @@ pub fn decode(bytes: &[u8]) -> Result<Photo, Error> {
 }
 
 fn unreadable(e: zune_jpeg::errors::DecodeErrors) -> Error {
-    format!("not a JPEG slimdeer can read: {}", e.to_string().trim()).into()
+    format!("not a JPEG vlcom can read: {}", e.to_string().trim()).into()
 }
 
 /// A compressed JPEG and what the search found.

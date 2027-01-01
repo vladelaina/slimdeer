@@ -1,9 +1,9 @@
 //! Builds the vendored libaom's AV1 encoder to write the same bytes on every target: no fused
 //! multiply-add, the inexact math functions and qsort routed to one implementation in Rust
-//! (vendor/clib: slimdeer_clib.h, included ahead of every file), and its multithreaded encoder, whose
+//! (vendor/clib: vlcom_clib.h, included ahead of every file), and its multithreaded encoder, whose
 //! workers src/workers.rs runs (on wasm32, vendor/clib's pthread.h locks for them). 64-bit ARM gets
 //! libaom's NEON code (arm64/config, as libaom's CMake generates it for AOM_TARGET_CPU=arm64 with
-//! CONFIG_EXCLUDE_SIMD_MISMATCH and slimdeer.patch, which leave out the SIMD whose results differ from
+//! CONFIG_EXCLUDE_SIMD_MISMATCH and vlcom.patch, which leave out the SIMD whose results differ from
 //! the C's); wasm32 the NEON functions that matter, on its SIMD128 through SIMDe (wasm/config, simde/);
 //! x86-64 selects integer kernels at runtime (x86_64/). All other targets use generic/config.
 
@@ -52,19 +52,19 @@ fn main() {
     if x86 {
         build.include(x86_64::config(&config));
     }
-    let clib = PathBuf::from(env::var("DEP_SLIMDEER_CLIB_INCLUDE").unwrap());
+    let clib = PathBuf::from(env::var("DEP_vlcom_CLIB_INCLUDE").unwrap());
     build
         .include(&aom)
         .include(&config)
         .define("NDEBUG", None)
-        // slimdeer.patch: leave the functions only inter frames use out of the encoder's tables
-        .define("SLIMDEER_STILL", "1")
+        // vlcom.patch: leave the functions only inter frames use out of the encoder's tables
+        .define("vlcom_STILL", "1")
         // libaom at -O0 (a debug build's) is tens of times slower; the bytes are the same at any level
         .opt_level(3)
         .warnings(false);
     // Include our math shims before every source file. MSVC uses /FI and disables
     // implicit multiply-add contraction under /fp:precise.
-    let header = clib.join("slimdeer_clib.h");
+    let header = clib.join("vlcom_clib.h");
     if build.get_compiler().is_like_msvc() {
         build.flag("/fp:precise").flag(format!("/FI{}", header.display()));
     } else {
@@ -73,7 +73,7 @@ fn main() {
     if wasm {
         // no C library: vendor/clib's headers and functions stand in for one; and SIMDe's arm_neon.h
         // for the compiler's, on SIMD128
-        build.include(env::var("DEP_SLIMDEER_CLIB_LIBC").unwrap()).include(root.join("simde")).flag("-ffreestanding").flag("-msimd128");
+        build.include(env::var("DEP_vlcom_CLIB_LIBC").unwrap()).include(root.join("simde")).flag("-ffreestanding").flag("-msimd128");
     }
     // every C file here is one libaom's CMake compiles into its library (with the configuration
     // above), and none is included by another
@@ -85,7 +85,7 @@ fn main() {
         // SIMD functions and their C fallbacks call each other.
         intel.sort();
         let mut simd = build.clone();
-        simd.define("SLIMDEER_AOM_SIMD", None);
+        simd.define("vlcom_AOM_SIMD", None);
         if !simd.get_compiler().is_like_msvc() {
             simd.flag("-mavx2");
         }
@@ -101,7 +101,7 @@ fn main() {
         files.extend(neon);
     }
     files.push(root.join("glue/aom_config.c"));
-    files.push(root.join("glue/slimdeer_aom.c"));
+    files.push(root.join("glue/vlcom_aom.c"));
     files.sort();
     if wasm {
         // to download: the files that took at least 0.1% of an encode (wasm/hot.txt, from round 7's

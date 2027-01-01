@@ -1,7 +1,7 @@
 //! Keep file I/O, name checks and diagnostics in input order. Only the
 //! compression of independent in-memory image buffers runs concurrently.
 use super::{destination, encode, fs, plain, Command, Error, Files, Format, Input, Instant};
-use slimdeer::batch;
+use vlcom::batch;
 use std::io::{self, Read};
 
 impl Input {
@@ -30,7 +30,7 @@ struct Job<'a> {
 
 fn failed(input: &Input, result: Result<(), Error>) -> bool {
     if let Err(e) = result {
-        eprintln!("slimdeer: {}: {e}", input.name());
+        eprintln!("vlcom: {}: {e}", input.name());
         return true;
     }
     false

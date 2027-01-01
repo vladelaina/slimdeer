@@ -1,16 +1,16 @@
 // Included by filter_enc.c. The reference is constant across filter levels
 // of one macroblock. Keep the individual scores to preserve the original
 // order of double additions even when just one chroma plane changes.
-#ifndef SLIMDEER_FILTER_SSIM_H_
-#define SLIMDEER_FILTER_SSIM_H_
+#ifndef vlcom_FILTER_SSIM_H_
+#define vlcom_FILTER_SSIM_H_
 
 #if VP8_SSIM_KERNEL != 3
 #error The filter statistics require the 7-tap SSIM kernel.
 #endif
 
-#ifdef SLIMDEER_FILTER_AVX2
+#ifdef vlcom_FILTER_AVX2
 #include "filter_ssim_avx2.h"
-extern int slimdeer_webp_has_avx2(void);
+extern int vlcom_webp_has_avx2(void);
 #endif
 
 typedef void (*ScorePlaneFunc)(const uint8_t*, const uint8_t*, int, int, double*);
@@ -87,8 +87,8 @@ static double GetMBSSIM(FilterSSIM* cache, const uint8_t* a, const uint8_t* b) {
   if (same_y && same_u && same_v) return cache->sum;
   if (!cache->valid) {
     cache->score = ScorePlane;
-#ifdef SLIMDEER_FILTER_AVX2
-    if (slimdeer_webp_has_avx2()) cache->score = ScorePlaneAVX2;
+#ifdef vlcom_FILTER_AVX2
+    if (vlcom_webp_has_avx2()) cache->score = ScorePlaneAVX2;
 #endif
   }
   if (!same_y) cache->score(a + Y_OFF_ENC, b + Y_OFF_ENC, 16, 3, cache->y);
@@ -107,4 +107,4 @@ static double GetMBSSIM(FilterSSIM* cache, const uint8_t* a, const uint8_t* b) {
   return sum;
 }
 
-#endif  // SLIMDEER_FILTER_SSIM_H_
+#endif  // vlcom_FILTER_SSIM_H_

@@ -2,25 +2,25 @@
 
 use std::path::PathBuf;
 
-use slimdeer::search;
+use vlcom::search;
 
 use super::encode::{named_by, Format};
 
-const HELP: &str = "slimdeer: smaller PNG and JPEG files, or WebP and AVIF, that look the same
+const HELP: &str = "vlcom: smaller PNG and JPEG files, or WebP and AVIF, that look the same
 
-Usage: slimdeer [OPTIONS] FILE...
+Usage: vlcom [OPTIONS] FILE...
 
 Compresses each PNG, JPEG or still WebP at a quality picked for it, next to it
 as NAME.min.EXT. Says nothing unless something goes wrong.
 
 Examples:
-  slimdeer photo.jpg                 writes photo.min.jpg
-  slimdeer *.png -d dist             writes dist/NAME.png for each
-  slimdeer -r assets -d dist         writes every image under assets to dist, in the same folders
-  slimdeer logo.png --format webp    writes logo.min.webp
-  slimdeer in.png -o out.avif        writes out.avif, the format as its name says
-  slimdeer shot.png --target 90      keeps a score of at least 90
-  slimdeer - < in.png > out.png      from stdin to stdout
+  vlcom photo.jpg                 writes photo.min.jpg
+  vlcom *.png -d dist             writes dist/NAME.png for each
+  vlcom -r assets -d dist         writes every image under assets to dist, in the same folders
+  vlcom logo.png --format webp    writes logo.min.webp
+  vlcom in.png -o out.avif        writes out.avif, the format as its name says
+  vlcom shot.png --target 90      keeps a score of at least 90
+  vlcom - < in.png > out.png      from stdin to stdout
 
 Options:
   -o, --output FILE    Write the one FILE's output here (- for stdout)
@@ -38,7 +38,7 @@ Options:
   -V, --version        Print the version
 
 Also:
-  slimdeer ORIGINAL --score OTHER    Print OTHER's SSIMULACRA2 score against ORIGINAL";
+  vlcom ORIGINAL --score OTHER    Print OTHER's SSIMULACRA2 score against ORIGINAL";
 
 pub struct Command {
     pub(super) files: Vec<String>,
@@ -50,7 +50,7 @@ pub struct Command {
     pub(super) json: bool,
     pub(super) score_against: Option<String>,
     pub(super) upscale: Option<usize>,
-    pub(super) settings: slimdeer::Settings,
+    pub(super) settings: vlcom::Settings,
 }
 
 /// The command line, or None where it asked for the help or the version (printed), or what's wrong
@@ -66,7 +66,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Command>, Stri
         json: false,
         score_against: None,
         upscale: None,
-        settings: slimdeer::Settings { clock: Some(super::now_ms), ..Default::default() },
+        settings: vlcom::Settings { clock: Some(super::now_ms), ..Default::default() },
     };
     let settings = &mut command.settings;
     let mut args = args.peekable();
@@ -93,8 +93,8 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Command>, Stri
             }
             "--device" => {
                 settings.device = match value()?.as_str() {
-                    "cpu" => slimdeer::Device::Cpu,
-                    "gpu" => slimdeer::Device::Gpu,
+                    "cpu" => vlcom::Device::Cpu,
+                    "gpu" => vlcom::Device::Gpu,
                     other => return Err(format!("unknown device: {other} (cpu or gpu)")),
                 };
             }
@@ -115,7 +115,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Command>, Stri
                 return Ok(None);
             }
             "-V" | "--version" => {
-                println!("slimdeer {}", env!("CARGO_PKG_VERSION"));
+                println!("vlcom {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "--score" => command.score_against = Some(value()?),
@@ -147,7 +147,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Command>, Stri
     if (command.score_against.is_some() || command.upscale.is_some()) && files.len() > 1 {
         return Err("--score and --upscale take one file".into());
     }
-    if command.upscale.is_some() && command.settings.device == slimdeer::Device::Gpu {
+    if command.upscale.is_some() && command.settings.device == vlcom::Device::Gpu {
         return Err("--upscale only runs on the CPU".into());
     }
     if command.upscale.is_some() && command.output.is_none() {

@@ -7,7 +7,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use slimdeer::{codec, RGBA};
+use vlcom::{codec, RGBA};
 
 /// A 96×80 PNG of flat blocks with fine noise, which a palette makes much smaller.
 fn sample() -> Vec<u8> {
@@ -28,7 +28,7 @@ fn sample() -> Vec<u8> {
 
 /// A fresh folder holding sample PNGs under `names`.
 fn folder(test: &str, names: &[&str]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("slimdeer-cli-{test}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vlcom-cli-{test}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     for name in names {
@@ -37,8 +37,8 @@ fn folder(test: &str, names: &[&str]) -> PathBuf {
     dir
 }
 
-fn slimdeer(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_slimdeer")).current_dir(dir).args(args).output().unwrap()
+fn vlcom(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_vlcom")).current_dir(dir).args(args).output().unwrap()
 }
 
 fn is_png(path: &Path) -> bool {
@@ -48,7 +48,7 @@ fn is_png(path: &Path) -> bool {
 #[test]
 fn writes_each_file_beside_it_and_says_nothing() {
     let dir = folder("beside", &["a.png", "b.png"]);
-    let run = slimdeer(&dir, &["a.png", "b.png"]);
+    let run = vlcom(&dir, &["a.png", "b.png"]);
     assert_eq!(run.status.code(), Some(0));
     assert!(run.stdout.is_empty() && run.stderr.is_empty(), "{}", String::from_utf8_lossy(&run.stderr));
     for name in ["a.min.png", "b.min.png"] {
@@ -61,11 +61,11 @@ fn writes_each_file_beside_it_and_says_nothing() {
 #[test]
 fn writes_into_a_folder_but_never_over_an_input() {
     let dir = folder("dir", &["a.png", "b.png"]);
-    let run = slimdeer(&dir, &["a.png", "b.png", "-d", "out/web"]);
+    let run = vlcom(&dir, &["a.png", "b.png", "-d", "out/web"]);
     assert_eq!(run.status.code(), Some(0), "{}", String::from_utf8_lossy(&run.stderr));
     assert!(is_png(&dir.join("out/web/a.png")) && is_png(&dir.join("out/web/b.png")));
     // the inputs' own folder: that name is the input's
-    let run = slimdeer(&dir, &["a.png", "-d", "."]);
+    let run = vlcom(&dir, &["a.png", "-d", "."]);
     assert_eq!(run.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&run.stderr).contains("would replace the input"));
     assert_eq!(fs::read(dir.join("a.png")).unwrap(), sample());
@@ -76,7 +76,7 @@ fn writes_into_a_folder_but_never_over_an_input() {
 #[test]
 fn names_one_output_with_o_in_the_format_its_name_says() {
     let dir = folder("output", &["a.png"]);
-    let run = slimdeer(&dir, &["a.png", "-o", "small.webp", "-v"]);
+    let run = vlcom(&dir, &["a.png", "-o", "small.webp", "-v"]);
     assert_eq!(run.status.code(), Some(0), "{}", String::from_utf8_lossy(&run.stderr));
     assert_eq!(&fs::read(dir.join("small.webp")).unwrap()[8..12], b"WEBP");
     // -v: one line, on stderr
@@ -87,7 +87,7 @@ fn names_one_output_with_o_in_the_format_its_name_says() {
 
 #[test]
 fn reads_stdin_and_writes_stdout() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_slimdeer")).arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vlcom")).arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(&sample()).unwrap();
     let run = child.wait_with_output().unwrap();
     assert_eq!(run.status.code(), Some(0));
@@ -97,14 +97,14 @@ fn reads_stdin_and_writes_stdout() {
 #[test]
 fn device_selection_is_explicit_and_defaults_to_cpu() {
     let dir = folder("device", &["a.png"]);
-    let invalid = slimdeer(&dir, &["--device", "unknown", "a.png"]);
+    let invalid = vlcom(&dir, &["--device", "unknown", "a.png"]);
     assert_eq!(invalid.status.code(), Some(2));
     assert!(!dir.join("a.min.png").exists());
-    assert!(slimdeer(&dir, &["--device=cpu", "a.png"]).status.success());
-    assert_eq!(fs::read(dir.join("a.min.png")).unwrap(), slimdeer::compress(&sample(), &Default::default()).unwrap().png);
+    assert!(vlcom(&dir, &["--device=cpu", "a.png"]).status.success());
+    assert_eq!(fs::read(dir.join("a.min.png")).unwrap(), vlcom::compress(&sample(), &Default::default()).unwrap().png);
     #[cfg(not(feature = "gpu"))]
     {
-        let missing = slimdeer(&dir, &["--device", "gpu", "a.png", "-o", "other.png"]);
+        let missing = vlcom(&dir, &["--device", "gpu", "a.png", "-o", "other.png"]);
         assert_eq!(missing.status.code(), Some(1));
         assert!(!dir.join("other.png").exists());
         assert!(String::from_utf8_lossy(&missing.stderr).contains("gpu feature"));
@@ -116,17 +116,17 @@ fn device_selection_is_explicit_and_defaults_to_cpu() {
 #[test]
 fn recurses_over_still_webp_without_replacing_the_source() {
     let dir = folder("webp-input", &[]);
-    let input = slimdeer::compress_webp(&sample(), &Default::default()).unwrap().webp;
+    let input = vlcom::compress_webp(&sample(), &Default::default()).unwrap().webp;
     fs::write(dir.join("a.WEBP"), &input).unwrap();
-    let run = slimdeer(&dir, &["-r", ".", "--device", "cpu", "--json"]);
+    let run = vlcom(&dir, &["-r", ".", "--device", "cpu", "--json"]);
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let output = fs::read(dir.join("a.min.WEBP")).unwrap();
-    assert!(slimdeer::webp::is_webp(&output) && output.len() <= input.len());
-    let legacy = slimdeer(&dir, &["--webp-fast", "a.WEBP", "-o", "legacy.webp"]);
+    assert!(vlcom::webp::is_webp(&output) && output.len() <= input.len());
+    let legacy = vlcom(&dir, &["--webp-fast", "a.WEBP", "-o", "legacy.webp"]);
     assert!(legacy.status.success());
     assert_eq!(fs::read(dir.join("legacy.webp")).unwrap(), output);
     assert_eq!(fs::read(dir.join("a.WEBP")).unwrap(), input);
-    assert!(!slimdeer(&dir, &["a.WEBP", "-o", "bad.png"]).status.success());
+    assert!(!vlcom(&dir, &["a.WEBP", "-o", "bad.png"]).status.success());
     assert!(!dir.join("bad.png").exists());
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -134,7 +134,7 @@ fn recurses_over_still_webp_without_replacing_the_source() {
 #[test]
 fn json_is_a_line_per_file() {
     let dir = folder("json", &["a.png", "b.png"]);
-    let run = slimdeer(&dir, &["a.png", "b.png", "--json"]);
+    let run = vlcom(&dir, &["a.png", "b.png", "--json"]);
     assert_eq!(run.status.code(), Some(0));
     let lines: Vec<String> = String::from_utf8(run.stdout).unwrap().lines().map(String::from).collect();
     assert_eq!(lines.len(), 2);
@@ -150,7 +150,7 @@ fn json_is_a_line_per_file() {
 fn a_bad_file_doesnt_stop_the_others() {
     let dir = folder("bad", &["good.png"]);
     fs::write(dir.join("notes.txt"), "not an image").unwrap();
-    let run = slimdeer(&dir, &["notes.txt", "missing.png", "good.png"]);
+    let run = vlcom(&dir, &["notes.txt", "missing.png", "good.png"]);
     assert_eq!(run.status.code(), Some(1));
     let said = String::from_utf8(run.stderr).unwrap();
     assert!(said.contains("notes.txt: not a PNG, JPEG or still WebP") && said.contains("missing.png: no such file"), "{said}");
@@ -162,9 +162,9 @@ fn a_bad_file_doesnt_stop_the_others() {
 fn a_command_it_cant_run_exits_2() {
     let dir = folder("usage", &["a.png", "b.png"]);
     for args in [&[][..], &["a.png", "b.png", "-o", "x.png"], &["--quality", "80", "a.png"], &["a.png", "--target", "101"], &["-", "--json"]] {
-        let run = slimdeer(&dir, args);
+        let run = vlcom(&dir, args);
         assert_eq!(run.status.code(), Some(2), "{args:?}");
-        assert!(String::from_utf8_lossy(&run.stderr).contains("slimdeer --help"), "{args:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("vlcom --help"), "{args:?}");
     }
     assert!(!dir.join("a.min.png").exists() && !dir.join("x.png").exists());
     fs::remove_dir_all(&dir).unwrap();
@@ -179,11 +179,11 @@ fn recurses_into_folders_with_r() {
     }
     fs::write(dir.join("assets/icons/notes.txt"), "not an image").unwrap();
     // a folder needs -r
-    let run = slimdeer(&dir, &["assets"]);
+    let run = vlcom(&dir, &["assets"]);
     assert_eq!(run.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&run.stderr).contains("assets: a folder; -r"));
     // beside each image, hidden folders and other files left alone, in the folders' order
-    let run = slimdeer(&dir, &["-r", "assets", "--json"]);
+    let run = vlcom(&dir, &["-r", "assets", "--json"]);
     assert_eq!(run.status.code(), Some(0), "{}", String::from_utf8_lossy(&run.stderr));
     let outputs: Vec<String> = String::from_utf8(run.stdout)
         .unwrap()
@@ -193,7 +193,7 @@ fn recurses_into_folders_with_r() {
     assert_eq!(outputs, ["assets/a.min.png", "assets/icons/b.min.PNG", "assets/icons/small/c.min.png"]);
     assert!(!dir.join("assets/.cache/d.min.png").exists());
     // again: the outputs aren't compressed a second time
-    let run = slimdeer(&dir, &["-r", "assets", "--json"]);
+    let run = vlcom(&dir, &["-r", "assets", "--json"]);
     assert_eq!(String::from_utf8(run.stdout).unwrap().lines().count(), 3);
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -205,22 +205,22 @@ fn copies_the_tree_into_d_and_keeps_its_images() {
         fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
         fs::write(dir.join(name), sample()).unwrap();
     }
-    let run = slimdeer(&dir, &["-r", "assets", "-d", "dist"]);
+    let run = vlcom(&dir, &["-r", "assets", "-d", "dist"]);
     assert_eq!(run.status.code(), Some(0), "{}", String::from_utf8_lossy(&run.stderr));
     assert!(is_png(&dir.join("dist/a.png")) && is_png(&dir.join("dist/icons/b.png")));
     // -d can't be the folder -r reads, whose images it would replace, however it is spelt
     for same in ["assets", "./assets", "assets/../assets", dir.join("assets").to_str().unwrap()] {
-        let run = slimdeer(&dir, &["-r", "assets", "-d", same]);
+        let run = vlcom(&dir, &["-r", "assets", "-d", same]);
         assert_eq!(run.status.code(), Some(2), "{same}");
     }
     assert_eq!(fs::read(dir.join("assets/icons/b.png")).unwrap(), sample());
     // -d inside the tree: its outputs aren't read as inputs on the next run
     for _ in 0..2 {
-        assert_eq!(slimdeer(&dir, &["-r", "assets", "-d", "assets/min"]).status.code(), Some(0));
+        assert_eq!(vlcom(&dir, &["-r", "assets", "-d", "assets/min"]).status.code(), Some(0));
     }
     assert!(is_png(&dir.join("assets/min/icons/b.png")) && !dir.join("assets/min/min").exists());
     // nor does -r go with -o's one output
-    assert_eq!(slimdeer(&dir, &["-r", "assets", "-o", "x.png"]).status.code(), Some(2));
+    assert_eq!(vlcom(&dir, &["-r", "assets", "-o", "x.png"]).status.code(), Some(2));
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -231,7 +231,7 @@ fn two_inputs_with_one_output_name_dont_overwrite_each_other() {
         fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
         fs::write(dir.join(name), sample()).unwrap();
     }
-    let run = slimdeer(&dir, &["-r", "a", "b", "-d", "dist", "--json"]);
+    let run = vlcom(&dir, &["-r", "a", "b", "-d", "dist", "--json"]);
     assert_eq!(run.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&run.stderr).replace('\\', "/").contains("dist/x.png is already a/x.png's output"));
     assert_eq!(String::from_utf8(run.stdout).unwrap().lines().count(), 1);
@@ -252,7 +252,7 @@ fn folder_links_arent_followed_and_unreadable_folders_dont_stop_the_rest() {
     symlink("..", dir.join("tree/up")).unwrap();
     fs::set_permissions(dir.join("tree/locked"), fs::Permissions::from_mode(0o000)).unwrap();
     let locked = fs::read_dir(dir.join("tree/locked")).is_err(); // not as root, which reads it anyway
-    let run = slimdeer(&dir, &["-r", "tree", "--json"]);
+    let run = vlcom(&dir, &["-r", "tree", "--json"]);
     fs::set_permissions(dir.join("tree/locked"), fs::Permissions::from_mode(0o755)).unwrap();
     let outputs = String::from_utf8(run.stdout).unwrap();
     assert!(outputs.contains(r#""output": "tree/a.min.png""#), "{outputs}");
@@ -272,13 +272,13 @@ fn an_output_never_replaces_another_input() {
     fs::create_dir_all(dir.join("assets/icons/icons")).unwrap();
     fs::write(dir.join("assets/icons/b.png"), sample()).unwrap();
     fs::write(dir.join("assets/icons/icons/b.png"), sample()).unwrap();
-    let run = slimdeer(&dir, &["-r", "assets/icons", "-d", "assets"]);
+    let run = vlcom(&dir, &["-r", "assets/icons", "-d", "assets"]);
     assert_eq!(run.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&run.stderr).replace('\\', "/").contains("assets/icons/b.png is another input"));
     assert_eq!(fs::read(dir.join("assets/icons/b.png")).unwrap(), sample());
     // one file given twice, spelt two ways, is each time its own input
     fs::write(dir.join("a.png"), sample()).unwrap();
-    let said = String::from_utf8(slimdeer(&dir, &["-d", ".", "a.png", "./a.png"]).stderr).unwrap();
+    let said = String::from_utf8(vlcom(&dir, &["-d", ".", "a.png", "./a.png"]).stderr).unwrap();
     assert_eq!(said.matches("would replace the input").count(), 2, "{said}");
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -292,7 +292,7 @@ fn outputs_differing_in_case_dont_overwrite_each_other() {
     }
     // a volume that ignores case (macOS's and Windows' by default) has one dist/x.png for both
     let ignores_case = dir.join("A/X.PNG").exists();
-    let run = slimdeer(&dir, &["-r", "a", "b", "-d", "dist"]);
+    let run = vlcom(&dir, &["-r", "a", "b", "-d", "dist"]);
     if ignores_case {
         assert_eq!(run.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&run.stderr).replace('\\', "/").contains("is already a/X.png's output"));
@@ -309,7 +309,7 @@ fn batch_keeps_report_order_and_continues_after_a_decode_error() {
     let mut broken = sample();
     broken.truncate(33);
     fs::write(dir.join("broken.png"), broken).unwrap();
-    let run = slimdeer(&dir, &["--json", "z.png", "broken.png", "a.png", "last.png"]);
+    let run = vlcom(&dir, &["--json", "z.png", "broken.png", "a.png", "last.png"]);
     assert_eq!(run.status.code(), Some(1));
     let stdout = String::from_utf8(run.stdout).unwrap();
     let lines: Vec<_> = stdout.lines().collect();
@@ -330,7 +330,7 @@ fn mixed_batch_keeps_each_format_extension_and_report_order() {
     let jpeg = mozjpeg::encode(&[85; 32 * 32], 32, 32, 1, &Default::default(), None, None).unwrap();
     fs::write(dir.join("first.jpeg"), &jpeg).unwrap();
     fs::write(dir.join("third.jpg"), &jpeg).unwrap();
-    let run = slimdeer(&dir, &["--json", "first.jpeg", "second.png", "third.jpg"]);
+    let run = vlcom(&dir, &["--json", "first.jpeg", "second.png", "third.jpg"]);
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let reports = String::from_utf8(run.stdout).unwrap();
     assert_eq!(reports.lines().count(), 3);
@@ -339,6 +339,6 @@ fn mixed_batch_keeps_each_format_extension_and_report_order() {
         assert!(dir.join(name).is_file());
     }
     assert!(is_png(&dir.join("second.min.png")));
-    assert_eq!(fs::read(dir.join("first.min.jpeg")).unwrap(), slimdeer::compress_jpeg(&jpeg, &Default::default()).unwrap().jpeg);
+    assert_eq!(fs::read(dir.join("first.min.jpeg")).unwrap(), vlcom::compress_jpeg(&jpeg, &Default::default()).unwrap().jpeg);
     fs::remove_dir_all(dir).unwrap();
 }

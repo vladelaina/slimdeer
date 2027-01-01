@@ -1,6 +1,6 @@
 //! Local UI for the native compressor. Only image bytes cross the loopback
 //! connection. ZIP contents, filenames and downloads stay in the browser.
-use slimdeer::{batch, Device, Settings};
+use vlcom::{batch, Device, Settings};
 use std::{
     fs::{File, OpenOptions},
     process::Command,
@@ -45,7 +45,7 @@ fn memory() -> Memory {
 // Only the lock is shared. No file names or image bytes are written. The OS
 // releases it when the owning file handle closes, even if a process exits.
 fn large_image_lock() -> std::io::Result<File> {
-    let file = OpenOptions::new().create(true).truncate(false).write(true).open(std::env::temp_dir().join("slimdeer-large-image.lock"))?;
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(std::env::temp_dir().join("vlcom-large-image.lock"))?;
     file.lock()?;
     Ok(file)
 }
@@ -118,7 +118,7 @@ struct Permit<'a> {
 impl Scheduler {
     fn acquire(&self, input: &[u8], pixels: usize, requested: Device) -> Result<Permit<'_>, &'static str> {
         let jpeg = input.starts_with(&[0xff, 0xd8, 0xff]);
-        let exclusive = pixels > 8_000_000 || slimdeer::apng::is_animated(input);
+        let exclusive = pixels > 8_000_000 || vlcom::apng::is_animated(input);
         // Never wait for another process while holding our own scheduler mutex.
         let lock = if exclusive { Some(large_image_lock().map_err(|_| "无法协调大图任务，请检查系统临时目录后重试")?) } else { None };
         let mut state = self.usage.lock().unwrap();
@@ -173,11 +173,11 @@ fn parse_options(url: &str) -> Option<(Device, &str, Option<f64>)> {
     (parts.next().is_none() && matches!(format, "png" | "jpeg" | "webp")).then_some((device, format, target))
 }
 
-fn encode(input: &[u8], format: &str, settings: &Settings) -> Result<Vec<u8>, slimdeer::codec::Error> {
+fn encode(input: &[u8], format: &str, settings: &Settings) -> Result<Vec<u8>, vlcom::codec::Error> {
     match format {
-        "jpeg" => slimdeer::compress_jpeg(input, settings).map(|r| r.jpeg),
-        "webp" => slimdeer::compress_webp(input, settings).map(|r| r.webp),
-        _ => slimdeer::compress(input, settings).map(|r| r.png),
+        "jpeg" => vlcom::compress_jpeg(input, settings).map(|r| r.jpeg),
+        "webp" => vlcom::compress_webp(input, settings).map(|r| r.webp),
+        _ => vlcom::compress(input, settings).map(|r| r.png),
     }
 }
 
@@ -210,7 +210,7 @@ fn handle(mut request: Request, app: &App) -> std::io::Result<()> {
                 )),
         );
     }
-    if request.method() != &Method::Post || !has("Origin", &app.origin) || !has("X-Slimdeer", "1") {
+    if request.method() != &Method::Post || !has("Origin", &app.origin) || !has("X-vlcom", "1") {
         return request.respond(Response::empty(403));
     }
     let url = request.url().to_owned();
@@ -258,8 +258,8 @@ fn handle(mut request: Request, app: &App) -> std::io::Result<()> {
     match result {
         Ok((bytes, used)) => request.respond(
             Response::from_data(bytes)
-                .with_header(header("X-Slimdeer-Active", &active.to_string()))
-                .with_header(header("X-Slimdeer-Device", if matches!(used, Device::Gpu) { "gpu" } else { "cpu" }))
+                .with_header(header("X-vlcom-Active", &active.to_string()))
+                .with_header(header("X-vlcom-Device", if matches!(used, Device::Gpu) { "gpu" } else { "cpu" }))
                 .with_header(header("Cache-Control", "no-store"))
                 .with_header(header("Content-Type", &format!("image/{format}"))),
         ),
@@ -280,9 +280,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Each request can use the entire shared Rayon pool for nested work.
     let jobs = threads.min(6);
     let escaped = gpu.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
-    let meta = format!(r#"<meta name="slimdeer-native" data-threads="{threads}" data-jobs="{jobs}" data-gpu="{escaped}">"#);
+    let meta = format!(r#"<meta name="vlcom-native" data-threads="{threads}" data-jobs="{jobs}" data-gpu="{escaped}">"#);
     let page = HTML.replace("<!-- native-engine -->", &meta);
-    println!("slimdeer | {threads} CPU threads | {gpu}\n{origin}/\nKeep this window open. Press Ctrl+C to stop.");
+    println!("vlcom | {threads} CPU threads | {gpu}\n{origin}/\nKeep this window open. Press Ctrl+C to stop.");
     if !std::env::args().any(|a| a == "--no-open") {
         #[cfg(windows)]
         let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", &origin]).spawn();

@@ -233,9 +233,9 @@ static uint32_t GetFilterMap(const uint8_t* alpha, int width, int height,
   return bit_map;
 }
 
-// slimdeer: lossless alpha only. Expose the same trials used below so Rayon
+// vlcom: lossless alpha only. Expose the same trials used below so Rayon
 // can run independent filters without also encoding a disposable VP8 frame.
-uint32_t slimdeer_alpha_filters(const WebPPicture* pic, int filtering,
+uint32_t vlcom_alpha_filters(const WebPPicture* pic, int filtering,
                                int effort) {
   if (!pic->a || pic->a_stride != pic->width || effort < 0 || effort > 6 ||
       filtering < 0 || filtering > 2) return 0;
@@ -246,7 +246,7 @@ uint32_t slimdeer_alpha_filters(const WebPPicture* pic, int filtering,
   return GetFilterMap(pic->a, pic->width, pic->height, filter, effort);
 }
 
-size_t slimdeer_alpha_trial(const WebPPicture* pic, int filter, int effort,
+size_t vlcom_alpha_trial(const WebPPicture* pic, int filter, int effort,
                            uint8_t** out) {
   FilterTrial trial;
   uint8_t* tmp = NULL;

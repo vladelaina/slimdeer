@@ -1,6 +1,6 @@
 //! Copy JavaScript buffers on the calling worker. The shared Rayon pool
 //! handles only Rust data. Return one independent result per input.
-use slimdeer::batch;
+use vlcom::batch;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -46,11 +46,11 @@ pub fn compress_batch(inputs: Vec<js_sys::Uint8Array>, webp: bool) -> Result<Vec
     Ok(batch::map(&buffers, |bytes| {
         let start = js_sys::Date::now();
         let result = if webp {
-            slimdeer::compress_webp(bytes, &settings).map(|out| (out.json(), out.webp))
-        } else if slimdeer::jpeg::is_jpeg(bytes) {
-            slimdeer::compress_jpeg(bytes, &settings).map(|out| (out.json(), out.jpeg))
+            vlcom::compress_webp(bytes, &settings).map(|out| (out.json(), out.webp))
+        } else if vlcom::jpeg::is_jpeg(bytes) {
+            vlcom::compress_jpeg(bytes, &settings).map(|out| (out.json(), out.jpeg))
         } else {
-            slimdeer::compress(bytes, &settings).map(|out| (out.json(), out.png))
+            vlcom::compress(bytes, &settings).map(|out| (out.json(), out.png))
         };
         let ms = js_sys::Date::now() - start;
         match result {

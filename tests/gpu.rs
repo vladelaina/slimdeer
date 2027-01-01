@@ -2,7 +2,7 @@
 //! cargo test --release --test gpu -- --ignored
 #![cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 
-use slimdeer::{codec, compress, search::Scorer, Device, Settings, RGBA};
+use vlcom::{codec, compress, search::Scorer, Device, Settings, RGBA};
 
 fn pixels(w: usize, h: usize, alpha: bool) -> Vec<RGBA> {
     (0..w * h)
@@ -91,8 +91,8 @@ fn webp_preview_is_repeatable_on_gpu() {
     let (w, h) = (701, 501);
     let settings = Settings { device: Device::Gpu, ..Default::default() };
     let input = codec::encode_rgba(&pixels(w, h, false), w, h);
-    let first = slimdeer::compress_webp(&input, &settings).unwrap();
-    let second = slimdeer::compress_webp(&input, &settings).unwrap();
+    let first = vlcom::compress_webp(&input, &settings).unwrap();
+    let second = vlcom::compress_webp(&input, &settings).unwrap();
     assert_eq!(first.json(), second.json());
     assert_eq!(first.score.to_bits(), second.score.to_bits());
     assert!(first.webp == second.webp);

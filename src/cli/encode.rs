@@ -20,11 +20,11 @@ impl Format {
             return Ok(Self::Png);
         }
         #[cfg(feature = "jpeg")]
-        if slimdeer::jpeg::is_jpeg(input) {
+        if vlcom::jpeg::is_jpeg(input) {
             return Ok(Self::Jpeg);
         }
         #[cfg(feature = "webp")]
-        if slimdeer::webp::is_webp(input) {
+        if vlcom::webp::is_webp(input) {
             return Ok(Self::Webp);
         }
         Err("not a PNG, JPEG or still WebP".into())
@@ -57,14 +57,14 @@ pub fn named_by(output: Option<&str>) -> Option<Format> {
 
 /// The file in `format`, its JSON report, and whether it is the input unchanged (nothing smaller
 /// kept the quality).
-pub fn encode(input: &[u8], source: Format, format: Format, settings: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
+pub fn encode(input: &[u8], source: Format, format: Format, settings: &vlcom::Settings) -> Result<(Vec<u8>, String, bool), Error> {
     match (format, source) {
         (Format::Webp, _) => encode_webp(input, settings),
         (_, Format::Webp) => Err("a WebP input can only be written as WebP".into()),
         (Format::Avif, _) => encode_avif(input, settings),
         (Format::Jpeg, Format::Jpeg) => encode_jpeg(input, settings),
         (Format::Png, Format::Png) => {
-            let result = slimdeer::compress(input, settings)?;
+            let result = vlcom::compress(input, settings)?;
             let json = result.json();
             Ok((result.png, json, result.outcome == "original"))
         }
@@ -74,37 +74,37 @@ pub fn encode(input: &[u8], source: Format, format: Format, settings: &slimdeer:
 }
 
 #[cfg(feature = "webp")]
-fn encode_webp(input: &[u8], settings: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
-    let result = slimdeer::compress_webp(input, settings)?;
+fn encode_webp(input: &[u8], settings: &vlcom::Settings) -> Result<(Vec<u8>, String, bool), Error> {
+    let result = vlcom::compress_webp(input, settings)?;
     let json = result.json();
     Ok((result.webp, json, result.mode == "original"))
 }
 
 #[cfg(not(feature = "webp"))]
-fn encode_webp(_: &[u8], _: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
-    Err("this slimdeer was built without the webp feature".into())
+fn encode_webp(_: &[u8], _: &vlcom::Settings) -> Result<(Vec<u8>, String, bool), Error> {
+    Err("this vlcom was built without the webp feature".into())
 }
 
 #[cfg(feature = "avif")]
-fn encode_avif(input: &[u8], settings: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
-    let result = slimdeer::compress_avif(input, settings)?;
+fn encode_avif(input: &[u8], settings: &vlcom::Settings) -> Result<(Vec<u8>, String, bool), Error> {
+    let result = vlcom::compress_avif(input, settings)?;
     let json = result.json();
     Ok((result.avif, json, false))
 }
 
 #[cfg(not(feature = "avif"))]
-fn encode_avif(_: &[u8], _: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
-    Err("this slimdeer was built without the avif feature".into())
+fn encode_avif(_: &[u8], _: &vlcom::Settings) -> Result<(Vec<u8>, String, bool), Error> {
+    Err("this vlcom was built without the avif feature".into())
 }
 
 #[cfg(feature = "jpeg")]
-fn encode_jpeg(input: &[u8], settings: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
-    let result = slimdeer::compress_jpeg(input, settings)?;
+fn encode_jpeg(input: &[u8], settings: &vlcom::Settings) -> Result<(Vec<u8>, String, bool), Error> {
+    let result = vlcom::compress_jpeg(input, settings)?;
     let json = result.json();
     Ok((result.jpeg, json, result.outcome == "original"))
 }
 
 #[cfg(not(feature = "jpeg"))]
-fn encode_jpeg(_: &[u8], _: &slimdeer::Settings) -> Result<(Vec<u8>, String, bool), Error> {
-    Err("this slimdeer was built without the jpeg feature".into())
+fn encode_jpeg(_: &[u8], _: &vlcom::Settings) -> Result<(Vec<u8>, String, bool), Error> {
+    Err("this vlcom was built without the jpeg feature".into())
 }

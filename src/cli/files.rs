@@ -19,7 +19,7 @@ impl Input {
         self.path.as_os_str() == "-"
     }
 
-    /// As slimdeer names it in what it says.
+    /// As vlcom names it in what it says.
     pub fn name(&self) -> String {
         if self.is_stdin() {
             "stdin".into()
@@ -78,7 +78,7 @@ impl Destination {
 
 /// The PNG, JPEG and still WebP files under `root`, by their extension, in order, and each folder below it that
 /// couldn't be read, with why. Every folder below is read, but not hidden files or folders, nor
-/// slimdeer's own NAME.min.EXT outputs, so that running it on a folder again doesn't compress those
+/// vlcom's own NAME.min.EXT outputs, so that running it on a folder again doesn't compress those
 /// too; nor `skip` (-d's folder, whose outputs keep the inputs' names, where it is in the tree);
 /// nor linked folders, which can lead out of the tree, or back up it and round again.
 pub fn images_under(root: &Path, skip: Option<&FileId>) -> (Vec<PathBuf>, Vec<(PathBuf, io::Error)>) {
@@ -130,7 +130,7 @@ fn is_image(path: &Path) -> bool {
         .is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|ext| e.eq_ignore_ascii_case(ext)) || (cfg!(feature = "webp") && e.eq_ignore_ascii_case("webp")))
 }
 
-/// slimdeer's output beside an input: NAME.min.EXT.
+/// vlcom's output beside an input: NAME.min.EXT.
 fn is_output(path: &Path) -> bool {
     path.file_stem().is_some_and(|stem| stem.to_string_lossy().ends_with(".min"))
 }

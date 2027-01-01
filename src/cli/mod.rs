@@ -13,7 +13,7 @@ pub type Error = Box<dyn std::error::Error>;
 
 /// Says what's wrong with a command it can't run; the exit code.
 pub fn usage_error(message: &str) -> i32 {
-    eprintln!("slimdeer: {message}\nTry 'slimdeer --help' for more.");
+    eprintln!("vlcom: {message}\nTry 'vlcom --help' for more.");
     2
 }
 

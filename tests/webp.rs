@@ -1,7 +1,7 @@
-//! End-to-end checks of slimdeer::compress_webp on small synthetic images.
+//! End-to-end checks of vlcom::compress_webp on small synthetic images.
 #![cfg(feature = "webp")]
 
-use slimdeer::{codec, compress_webp, search, webp, Settings, RGBA};
+use vlcom::{codec, compress_webp, search, webp, Settings, RGBA};
 
 /// A 96×80 test image: smooth gradients with a little noise (where lossy WebP wins), and optionally
 /// a translucent disc.
@@ -184,7 +184,7 @@ fn webp_supports_custom_settings_and_preview() {
     assert!(out.png.unwrap().report.preview > 1);
     let small = png(&photo(false));
     for reference_quality in [None, Some(64)] {
-        let webp = slimdeer::WebpOptions { reference_quality, autofilter: false, slow_lossless_level: Some(7), ..Default::default() };
+        let webp = vlcom::WebpOptions { reference_quality, autofilter: false, slow_lossless_level: Some(7), ..Default::default() };
         let result = compress_webp(&small, &Settings { webp, preview_pixels: 0, ..Default::default() }).unwrap();
         assert_eq!(result.reference.map(|r| r.0), reference_quality.map(u32::from));
         assert_eq!(result.png.unwrap().report.preview, 1);
@@ -208,8 +208,8 @@ fn automatic_quality_follows_tinypngs_webp() {
 }
 
 /// The bytes on every platform: libwebp is built as plain C without fused multiply-add, and its math
-/// functions and qsort are slimdeer's own (vendor/libwebp), so the command line and the browser build
-/// write the same files. A change that alters slimdeer's output on purpose updates these.
+/// functions and qsort are vlcom's own (vendor/libwebp), so the command line and the browser build
+/// write the same files. A change that alters vlcom's output on purpose updates these.
 #[test]
 fn same_bytes_everywhere() {
     let digest = |input: &[u8], target| {
@@ -279,19 +279,19 @@ fn refuses_what_webp_cant_show() {
 
 #[test]
 fn command_line_picks_webp_from_the_name() {
-    let dir = std::env::temp_dir().join(format!("slimdeer-webp-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vlcom-webp-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (input, output) = (dir.join("in.png"), dir.join("out.webp"));
     std::fs::write(&input, png(&photo(false))).unwrap();
     let run =
-        std::process::Command::new(env!("CARGO_BIN_EXE_slimdeer")).arg(&input).arg("-o").arg(&output).args(["--target", "70", "--json"]).output().unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_vlcom")).arg(&input).arg("-o").arg(&output).args(["--target", "70", "--json"]).output().unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let report = String::from_utf8(run.stdout).unwrap();
     assert!(report.starts_with(r#"{"format": "webp", "target": 70.00"#), "{report}");
     let file = std::fs::read(&output).unwrap();
     assert_eq!(&file[8..12], b"WEBP");
     // --score reads it back, and gets the report's score
-    let score = std::process::Command::new(env!("CARGO_BIN_EXE_slimdeer")).arg(&input).arg("--score").arg(&output).output().unwrap();
+    let score = std::process::Command::new(env!("CARGO_BIN_EXE_vlcom")).arg(&input).arg("--score").arg(&output).output().unwrap();
     let score: f64 = String::from_utf8(score.stdout).unwrap().trim().parse().unwrap();
     let reported: f64 = report.split(r#""score": "#).nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
     assert!(score >= 70.0 && (score - reported).abs() < 1e-3, "{score} vs {reported}");

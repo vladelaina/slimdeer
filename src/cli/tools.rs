@@ -2,14 +2,14 @@
 
 use std::fs;
 
-use slimdeer::{codec, search};
+use vlcom::{codec, search};
 
 use super::Error;
 
 /// --score: SSIMULACRA2 of `other` against `file`, printed.
-pub fn score(file: &str, other: &str, device: slimdeer::Device) -> Result<(), Error> {
+pub fn score(file: &str, other: &str, device: vlcom::Device) -> Result<(), Error> {
     let input = fs::read(file)?;
-    if slimdeer::apng::is_animated(&input) {
+    if vlcom::apng::is_animated(&input) {
         println!("{:.4}", frame_scores(&input, &fs::read(other)?, device)?.into_iter().fold(f64::INFINITY, f64::min));
         return Ok(());
     }
@@ -32,17 +32,17 @@ pub fn upscale(file: &str, output: &str, k: usize) -> Result<(), Error> {
 
 /// SSIMULACRA2 of each frame of animation `a` against the frame animation `b` shows at the same
 /// time (b may have merged frames that repeat into longer ones), default images aside.
-fn frame_scores(a: &[u8], b: &[u8], device: slimdeer::Device) -> Result<Vec<f64>, Error> {
-    let (a, b) = (slimdeer::apng::decode(a)?, slimdeer::apng::decode(b)?);
+fn frame_scores(a: &[u8], b: &[u8], device: vlcom::Device) -> Result<Vec<f64>, Error> {
+    let (a, b) = (vlcom::apng::decode(a)?, vlcom::apng::decode(b)?);
     if (a.width, a.height) != (b.width, b.height) {
         return Err("animations differ in size".into());
     }
-    let starts = |timing: &slimdeer::apng::Timing| {
+    let starts = |timing: &vlcom::apng::Timing| {
         let seconds = |&(num, den): &(u16, u16)| num as f64 / if den == 0 { 100.0 } else { den as f64 };
         timing.delays.iter().scan(0.0, |t, d| Some(std::mem::replace(t, *t + seconds(d)))).collect::<Vec<f64>>()
     };
     let (sa, sb) = (starts(&a.timing), starts(&b.timing));
-    fn frame(anim: &slimdeer::apng::Animation, i: usize) -> &[slimdeer::RGBA] {
+    fn frame(anim: &vlcom::apng::Animation, i: usize) -> &[vlcom::RGBA] {
         let (n, f) = (anim.width * anim.height, i + anim.timing.default_image as usize);
         &anim.pixels[f * n..(f + 1) * n]
     }
@@ -59,14 +59,14 @@ fn frame_scores(a: &[u8], b: &[u8], device: slimdeer::Device) -> Result<Vec<f64>
 /// orientation says, as viewers show it), as RGBA.
 fn decode_any(bytes: &[u8]) -> Result<codec::Bitmap, Error> {
     #[cfg(feature = "jpeg")]
-    if slimdeer::jpeg::is_jpeg(bytes) {
-        let photo = slimdeer::jpeg::decode(bytes)?;
-        let (pixels, width, height) = slimdeer::jpeg::oriented(photo.pixels, photo.width, photo.height, photo.orientation);
+    if vlcom::jpeg::is_jpeg(bytes) {
+        let photo = vlcom::jpeg::decode(bytes)?;
+        let (pixels, width, height) = vlcom::jpeg::oriented(photo.pixels, photo.width, photo.height, photo.orientation);
         return Ok(codec::Bitmap { pixels, width, height });
     }
     #[cfg(feature = "webp")]
     if bytes.starts_with(b"RIFF") {
-        return slimdeer::webp::decode(bytes);
+        return vlcom::webp::decode(bytes);
     }
     codec::decode(bytes)
 }

@@ -1,4 +1,4 @@
-Third-party software compiled into slimdeer's browser builds (web/pkg, web/pkg-mt; web/pkg-avif and
+Third-party software compiled into vlcom's browser builds (web/pkg, web/pkg-mt; web/pkg-avif and
 web/pkg-avif-mt add libaom), and its licenses.
 Each license text below is followed by the crates it covers.
 
@@ -3226,7 +3226,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-slimdeer-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
+vlcom-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
 ------------------------------------------------------------------------------
 Copyright (c) 2016, Alliance for Open Media. All rights reserved.
 
@@ -3256,7 +3256,7 @@ ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-slimdeer-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
+vlcom-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
 ------------------------------------------------------------------------------
 Alliance for Open Media Patent License 1.0
 
@@ -3367,7 +3367,7 @@ Alliance for Open Media Patent License 1.0
       License was issued.
 
 ==============================================================================
-slimdeer-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
+vlcom-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
 ------------------------------------------------------------------------------
 Copyright (c) 2006, 2008 Edward Rosten
 All rights reserved.
@@ -3401,7 +3401,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-slimdeer-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
+vlcom-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
 ------------------------------------------------------------------------------
 The MIT License (MIT)
 Copyright (c) 2016 Peter Goldsborough
@@ -3424,7 +3424,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-slimdeer-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
+vlcom-libaom 3.15.2 (BSD-2-Clause AND BSD-3-Clause AND MIT)
 ------------------------------------------------------------------------------
 Copyright (c) 2017 Evan Nemerson <evan@nemerson.com>
 
@@ -3448,7 +3448,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-slimdeer-libwebp 1.6.0 (BSD-3-Clause AND MIT)
+vlcom-libwebp 1.6.0 (BSD-3-Clause AND MIT)
 ------------------------------------------------------------------------------
 Copyright (c) 2010, Google Inc. All rights reserved.
 
@@ -3481,7 +3481,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-slimdeer-libwebp 1.6.0 (BSD-3-Clause AND MIT)
+vlcom-libwebp 1.6.0 (BSD-3-Clause AND MIT)
 ------------------------------------------------------------------------------
 Additional IP Rights Grant (Patents)
 ------------------------------------
@@ -3508,7 +3508,7 @@ for these implementations of WebM shall terminate as of the date such
 litigation is filed.
 
 ==============================================================================
-slimdeer-mozjpeg 4.1.5 (IJG AND BSD-3-Clause AND MIT)
+vlcom-mozjpeg 4.1.5 (IJG AND BSD-3-Clause AND MIT)
 ------------------------------------------------------------------------------
 libjpeg-turbo Licenses
 ======================
@@ -3644,7 +3644,7 @@ desirable to choose a license that granted us the same protections for new code
 that were granted to the IJG for code derived from their software.
 
 ==============================================================================
-slimdeer-mozjpeg 4.1.5 (IJG AND BSD-3-Clause AND MIT)
+vlcom-mozjpeg 4.1.5 (IJG AND BSD-3-Clause AND MIT)
 ------------------------------------------------------------------------------
 libjpeg-turbo note:  This file has been modified by The libjpeg-turbo Project
 to include only information relevant to libjpeg-turbo, to wordsmith certain
@@ -4049,7 +4049,7 @@ freely, subject to the following restrictions:
 ==============================================================================
 Published without a license file (license as declared):
 enough 0.4.5 (MIT OR Apache-2.0)
-slimdeer-clib 0.1.0 (MIT)
+vlcom-clib 0.1.0 (MIT)
 wasm_sync 0.1.2 (MIT OR Apache-2.0)
 zenpixels 0.2.16 (Apache-2.0 OR MIT)
 

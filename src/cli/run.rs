@@ -23,13 +23,13 @@ type Encoded = (Vec<u8>, String, bool);
 impl Command {
     /// Runs it; the exit code.
     pub fn run(&self) -> i32 {
-        if self.settings.device == slimdeer::Device::Gpu {
+        if self.settings.device == vlcom::Device::Gpu {
             let start = Instant::now();
             match self.settings.device.name() {
-                Ok(name) if self.verbose => eprintln!("slimdeer: GPU processing on {name} (OpenCL, initialized in {:.3} s)", start.elapsed().as_secs_f64()),
+                Ok(name) if self.verbose => eprintln!("vlcom: GPU processing on {name} (OpenCL, initialized in {:.3} s)", start.elapsed().as_secs_f64()),
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!("slimdeer: {e}. Use --device cpu to run on the CPU.");
+                    eprintln!("vlcom: {e}. Use --device cpu to run on the CPU.");
                     return 1;
                 }
             }
@@ -43,7 +43,7 @@ impl Command {
             return match result {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("slimdeer: {e}");
+                    eprintln!("vlcom: {e}");
                     1
                 }
             };
@@ -55,7 +55,7 @@ impl Command {
                 return usage_error(&format!("-d {} is a folder -r reads: its images would be replaced", dir.display()));
             }
             if let Err(e) = fs::create_dir_all(dir) {
-                eprintln!("slimdeer: {}: {}", dir.display(), plain(e));
+                eprintln!("vlcom: {}: {}", dir.display(), plain(e));
                 return 1;
             }
         }
@@ -79,13 +79,13 @@ impl Command {
                 continue;
             }
             if !self.recursive {
-                eprintln!("slimdeer: {file}: a folder; -r compresses the images in it");
+                eprintln!("vlcom: {file}: a folder; -r compresses the images in it");
                 failed = true;
                 continue;
             }
             let (found, unread) = images_under(&path, skip.as_ref());
             for (folder, e) in unread {
-                eprintln!("slimdeer: {}: {}", folder.display(), plain(e));
+                eprintln!("vlcom: {}: {}", folder.display(), plain(e));
                 failed = true;
             }
             inputs.extend(found.into_iter().map(|image| Input { path: image, root: Some(path.clone()) }));
@@ -130,7 +130,7 @@ impl Command {
     }
 }
 
-/// The files a run reads, and those it has written and whose they are: a name slimdeer makes up
+/// The files a run reads, and those it has written and whose they are: a name vlcom makes up
 /// mustn't replace an input, nor any output another input's (x.png from two folders -r reads into one -d, X.png and
 /// x.png where a volume ignores case, logo.png and logo.jpg as WebP).
 struct Files {

@@ -1,4 +1,4 @@
-"""Compare two slimdeer builds on a folder of still WebPs.
+"""Compare two vlcom builds on a folder of still WebPs.
 
 python bench/webp_devices.py OLD_EXE NEW_EXE SOURCE_DIR NEW_RESULTS_DIR [--old-fast] [--batch-trials N]
 Use --old-fast for an older build that required the fast search flag.

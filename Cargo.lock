@@ -148,7 +148,7 @@ dependencies = [
  "png",
  "ravif",
  "rgb",
- "slimdeer",
+ "vlcom",
 ]
 
 [[package]]
@@ -935,7 +935,7 @@ dependencies = [
  "palette",
  "quantette",
  "quantizr",
- "slimdeer",
+ "vlcom",
 ]
 
 [[package]]
@@ -1181,7 +1181,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "slimdeer"
+name = "vlcom"
 version = "0.3.1"
 dependencies = [
  "crc32fast",
@@ -1194,15 +1194,15 @@ dependencies = [
  "png",
  "rayon",
  "rgb",
- "slimdeer-libaom",
- "slimdeer-libwebp",
- "slimdeer-mozjpeg",
+ "vlcom-libaom",
+ "vlcom-libwebp",
+ "vlcom-mozjpeg",
  "zune-core",
  "zune-jpeg",
 ]
 
 [[package]]
-name = "slimdeer-clib"
+name = "vlcom-clib"
 version = "0.1.0"
 dependencies = [
  "cc",
@@ -1210,47 +1210,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "slimdeer-desktop"
+name = "vlcom-desktop"
 version = "0.1.0"
 dependencies = [
  "mimalloc",
  "rayon",
- "slimdeer",
+ "vlcom",
  "tiny_http",
  "windows-sys",
 ]
 
 [[package]]
-name = "slimdeer-libaom"
+name = "vlcom-libaom"
 version = "3.15.2"
 dependencies = [
  "cc",
  "rayon",
- "slimdeer-clib",
+ "vlcom-clib",
 ]
 
 [[package]]
-name = "slimdeer-libwebp"
+name = "vlcom-libwebp"
 version = "1.6.0"
 dependencies = [
  "cc",
- "slimdeer-clib",
+ "vlcom-clib",
 ]
 
 [[package]]
-name = "slimdeer-mozjpeg"
+name = "vlcom-mozjpeg"
 version = "4.1.5"
 dependencies = [
  "cc",
- "slimdeer-clib",
+ "vlcom-clib",
 ]
 
 [[package]]
-name = "slimdeer-wasm"
+name = "vlcom-wasm"
 version = "0.1.0"
 dependencies = [
  "js-sys",
- "slimdeer",
+ "vlcom",
  "wasm-bindgen",
  "wasm-bindgen-rayon",
 ]
@@ -1430,8 +1430,8 @@ version = "0.1.0"
 dependencies = [
  "rayon",
  "rgb",
- "slimdeer",
- "slimdeer-libwebp",
+ "vlcom",
+ "vlcom-libwebp",
 ]
 
 [[package]]

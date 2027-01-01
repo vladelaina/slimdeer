@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>文件夹图片压缩 · slimdeer</title>
+<title>文件夹图片压缩 · vlcom</title>
 <!-- native-engine -->
 <style>
 *{box-sizing:border-box}
@@ -89,7 +89,7 @@ summary{cursor:pointer;margin-top:12px}
 #hint{display:block;margin-top:6px}
 </style>
 <main>
-<header><strong>slimdeer</strong><small>●　仅在本机处理，图片不会上传</small></header>
+<header><strong>vlcom</strong><small>●　仅在本机处理，图片不会上传</small></header>
 <h1>整个文件夹，<mark>一键压缩</mark></h1>
 <p>保留原目录，先对比画质，再下载。</p>
 <section id="batch">
@@ -247,7 +247,7 @@ onmessage = async ({data:{file, moduleURL, module, convert, target, endpoint, gp
     const png = tag(0)==='\x89PNG';
     const format = convert || webp ? 'webp' : jpeg ? 'jpeg' : png ? 'png' : null;
     if (!format && /\.(png|apng|jpe?g|jfif|webp)$/i.test(file.name)) throw Error('无法识别图片格式');
-    let mode = 'slimdeer';
+    let mode = 'vlcom';
     let bytes;
     if (animated || !format) {
       bytes = new Uint8Array(await file.arrayBuffer());
@@ -278,10 +278,10 @@ onmessage = async ({data:{file, moduleURL, module, convert, target, endpoint, gp
       }
       if (endpoint) {
         const url = endpoint+'/'+(useGPU?'gpu':'cpu')+'/'+format+'/'+(target ?? 'auto');
-        const response = await fetch(url,{method:'POST',headers:{'X-Slimdeer':'1'},body:input,redirect:'error'});
+        const response = await fetch(url,{method:'POST',headers:{'X-vlcom':'1'},body:input,redirect:'error'});
         if (!response.ok) throw Error(await response.text() || '本机压缩失败');
-        simultaneous = Number(response.headers.get('X-Slimdeer-Active'));
-        mode = response.headers.get('X-Slimdeer-Device')==='gpu' ? 'Rust · CPU + OpenCL' : 'Rust · CPU';
+        simultaneous = Number(response.headers.get('X-vlcom-Active'));
+        mode = response.headers.get('X-vlcom-Device')==='gpu' ? 'Rust · CPU + OpenCL' : 'Rust · CPU';
         if (useGPU && mode==='Rust · CPU') mode += '（已回退到 CPU）';
         bytes = new Uint8Array(await response.arrayBuffer());
       } else {
@@ -295,12 +295,12 @@ onmessage = async ({data:{file, moduleURL, module, convert, target, endpoint, gp
         // Each worker owns a separate Wasm heap. Only one oversized image
         // should grow a heap at a time, and that worker is released afterwards.
         bytes = large && navigator.locks
-          ? await navigator.locks.request('slimdeer-large-image',encode) : await encode();
+          ? await navigator.locks.request('vlcom-large-image',encode) : await encode();
       }
     }
     postMessage({blob:new Blob([bytes],{type:format ? 'image/'+format : file.type}), crc:crc32(bytes), mode, simultaneous, release:large && !endpoint});
   } catch (e) {
-    postMessage({error:endpoint && e.message==='Failed to fetch' ? '无法连接本机引擎，请重新启动 slimdeer-desktop' : e.message || '无法压缩图片'});
+    postMessage({error:endpoint && e.message==='Failed to fetch' ? '无法连接本机引擎，请重新启动 vlcom-desktop' : e.message || '无法压缩图片'});
   } finally {
     bitmap?.close();
   }
@@ -309,7 +309,7 @@ onmessage = async ({data:{file, moduleURL, module, convert, target, endpoint, gp
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const desktop = document.querySelector('meta[name="slimdeer-native"]')?.dataset;
+const desktop = document.querySelector('meta[name="vlcom-native"]')?.dataset;
 const threads = desktop ? Number(desktop.jobs) : Math.min(navigator.hardwareConcurrency || 4, navigator.deviceMemory <= 4 ? 1 : 3);
 $('engine').textContent = desktop ? '本机 Rust · CPU 线程池 '+desktop.threads+' 线程' : 'WebAssembly · CPU · 最多 '+threads+' 张并行';
 if (desktop) {
@@ -338,9 +338,9 @@ async function loadEngine() {
     const module = await WebAssembly.compile(Uint8Array.from(atob(wasm), c => c.charCodeAt(0)));
     return {moduleURL, module};
   }
-  const moduleURL = new URL('pkg/slimdeer_wasm.js',location.href).href;
-  const response = await fetch('pkg/slimdeer_wasm_bg.wasm');
-  if (!response.ok) throw Error('找不到 slimdeer 引擎，请先运行 web/build.sh');
+  const moduleURL = new URL('pkg/vlcom_wasm.js',location.href).href;
+  const response = await fetch('pkg/vlcom_wasm_bg.wasm');
+  if (!response.ok) throw Error('找不到 vlcom 引擎，请先运行 web/build.sh');
   return {moduleURL, module:await WebAssembly.compile(await response.arrayBuffer())};
 }
 let engine;
@@ -623,7 +623,7 @@ function showResults(items) {
     try {
       archiveURL ??= URL.createObjectURL(zip(items));
       const link = document.createElement('a');
-      link.download = archiveName || (items.every(job => job.path.startsWith(root+'/')) ? root : 'slimdeer')+'.zip';
+      link.download = archiveName || (items.every(job => job.path.startsWith(root+'/')) ? root : 'vlcom')+'.zip';
       link.href = archiveURL;
       link.click();
       $('updated').hidden = true;
@@ -707,7 +707,7 @@ function syncSettings() {
   $('value').value = $('auto').checked ? '自动' : $('quality').value;
   $('formats').textContent = convert
     ? '转换后只更换扩展名，重名时添加序号。动态 WebP 原样保留，其他动图转码只保留首帧。'
-    : 'slimdeer 自动压缩 PNG、JPEG 和静态 WebP。其他图片原样保留。';
+    : 'vlcom 自动压缩 PNG、JPEG 和静态 WebP。其他图片原样保留。';
 }
 $('jobs').onchange = $('gpu').onchange = () => { forgetOutputs(); schedule(0); };
 $('convert').onchange = $('auto').onchange = () => schedule(0);
@@ -780,7 +780,7 @@ async function run(scan) {
     if (!files.some(isImage)) throw Error(issues[0] || '没有找到可处理的图片');
     await identifyInputs(files);
     reset();
-    if (inputs.length===1 && isZip(inputs[0])) archiveName = inputs[0].file.name.replace(/\.zip$/i,'')+'-slimdeer.zip';
+    if (inputs.length===1 && isZip(inputs[0])) archiveName = inputs[0].file.name.replace(/\.zip$/i,'')+'-vlcom.zip';
     originals = files;
     warnings = issues;
   } catch (e) {
@@ -816,7 +816,7 @@ async function processBatch() {
     warnings.forEach(note);
     const jobs = prepare(originals,convert);
     if (!jobs.length) throw Error('没有找到可处理的图片');
-    $('status').textContent = '正在加载 slimdeer…';
+    $('status').textContent = '正在加载 vlcom…';
     engine ??= loadEngine().catch(error => { engine = null; throw error; });
     const bindings = await engine;
     signal.throwIfAborted();

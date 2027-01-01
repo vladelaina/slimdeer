@@ -1,6 +1,6 @@
-//! End-to-end checks of slimdeer::compress on small synthetic images.
+//! End-to-end checks of vlcom::compress on small synthetic images.
 
-use slimdeer::{codec, compress, search, Settings, RGBA};
+use vlcom::{codec, compress, search, Settings, RGBA};
 
 /// A 96×80 test image: flat colored blocks with fine noise (which costs a lossless PNG dearly and a
 /// palette little) and, optionally, a translucent disc.

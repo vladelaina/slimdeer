@@ -1,4 +1,4 @@
-// Runs slimdeer's WebAssembly compressor off the main thread: a PNG to PNG, WebP
+// Runs vlcom's WebAssembly compressor off the main thread: a PNG to PNG, WebP
 // or AVIF, a JPEG to JPEG, WebP or AVIF. On a cross-origin isolated page (see serve.py) it loads the
 // threaded build, whose rayon pool spreads each file's quantizing, encoding, scoring and oxipng over
 // all cores; elsewhere, or with ?single, the single-threaded one. With ?avif, the build with AVIF
@@ -48,7 +48,7 @@ function jpegSize(jpeg) {
 }
 
 const ready = (async () => {
-  const mod = await import(`./pkg${avif ? "-avif" : ""}${threaded ? "-mt" : ""}/slimdeer_wasm.js`);
+  const mod = await import(`./pkg${avif ? "-avif" : ""}${threaded ? "-mt" : ""}/vlcom_wasm.js`);
   await mod.default();
   if (threaded) {
     await mod.initThreadPool(navigator.hardwareConcurrency);
@@ -63,7 +63,7 @@ const WEBP_MAX_SIDE = 16383;
 
 async function single(data) {
   // format: "png" or "jpeg" (a PNG's or a JPEG's own), "webp" or "avif"; no target: automatic quality;
-  // no preview: slimdeer's default
+  // no preview: vlcom's default
   const { id, bytes, format, target, preview } = data;
   try {
     const input = new Uint8Array(bytes);
